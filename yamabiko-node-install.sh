@@ -19,7 +19,7 @@
 #                     创建后在菜单 [3]/[4] 自行调整
 #   --port N          UDP 监听端口，默认随机高位端口（40000-59999）
 #   --hop A-B         端口跳跃范围，默认与端口同千位段的高位范围；--hop off 关闭
-#   --sni NAME        握手伪装域名（look quic 的 look-site），默认 www.cloudflare.com
+#   --sni NAME        握手伪装域名高级覆盖（菜单不暴露）；不给则按出口地自动探测选定
 #   --look quic|obfs  握手伪装，默认 quic；obfs（旧值 off 同义）走 -obfs
 #   --password PW     连接密钥，默认随机（重跑保留原有密钥）
 #   --wan-if IF       WAN 网卡，默认取默认路由的网卡
@@ -30,7 +30,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.3.0"
+SCRIPT_VER="2.3.4"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -145,23 +145,30 @@ svc_is_active() {
   fi
 }
 
-show_logs_tail() { # 最近 20 行
+show_logs_tail() { # $1=行数，默认 20
   detect_init >/dev/null 2>&1 || true
+  local n="${1:-20}"
   if [ "$INIT" = "openrc" ]; then
-    [ -f "$LOG_FILE" ] && tail -n 20 "$LOG_FILE" || say "(还没有日志文件 $LOG_FILE)"
+    [ -f "$LOG_FILE" ] && tail -n "$n" "$LOG_FILE" || say "(还没有日志文件 $LOG_FILE)"
   else
-    journalctl -u "$SVC.service" -n 20 --no-pager 2>/dev/null || true
+    journalctl -u "$SVC.service" -n "$n" --no-pager 2>/dev/null || true
   fi
 }
 
 show_logs_follow() {
   detect_init >/dev/null 2>&1 || true
+  # Ctrl+C 只中断日志、返回菜单，不退出脚本：给脚本挂 INT trap 吞掉信号，
+  # 前台的 tail/journalctl 仍是默认处置、收到 SIGINT 自己退出，函数随即返回。
+  # （不能用 trap '' 忽略——忽略处置会被子进程继承，tail 就退不出来了。）
+  # trap 只在看日志期间生效，出来后恢复默认。
+  trap ':' INT
   if [ "$INIT" = "openrc" ]; then
     touch "$LOG_FILE" 2>/dev/null || true
     tail -n 20 -f "$LOG_FILE" || true
   else
     journalctl -u "$SVC.service" -f --no-pager || true
   fi
+  trap - INT
 }
 
 log_hint() {
@@ -258,6 +265,47 @@ validate_state() {
 }
 
 # ---- 分享链接 ----
+# ---- 出口地 SNI 自动探测 ----
+# 创建新节点时按公网出口国家选当地常见大站域名作握手伪装 SNI，
+# 不再提供手动配置（CLI --sni 保留作高级覆盖）。已有节点 env 里有 SNI 就不重测。
+sni_for_country() { # $1=国家代码（ISO 3166-1 alpha-2）-> SNI 域名，未收录输出空
+  case "$1" in
+    US) echo "www.microsoft.com" ;;
+    CA) echo "www.cbc.ca" ;;
+    GB) echo "www.bbc.co.uk" ;;
+    DE) echo "www.telekom.de" ;;
+    FR) echo "www.orange.fr" ;;
+    NL) echo "www.kpn.com" ;;
+    CH) echo "www.swisscom.ch" ;;
+    SE) echo "www.svt.se" ;;
+    JP) echo "www.sony.co.jp" ;;
+    HK) echo "www.mtr.com.hk" ;;
+    TW) echo "www.cht.com.tw" ;;
+    SG) echo "www.singtel.com" ;;
+    KR) echo "www.naver.com" ;;
+    AU) echo "www.telstra.com.au" ;;
+    IN) echo "www.airtel.in" ;;
+    BR) echo "www.globo.com" ;;
+    *)  echo "" ;;
+  esac
+}
+
+# detect_sni: SNI 已有值（env 沿用或 --sni 覆盖）直接跳过；
+# 否则查出口国家选 SNI，探测失败静默留空，由 fill_defaults 兜底 www.cloudflare.com
+detect_sni() {
+  [ -n "$SNI" ] && return 0
+  progress "安装中: 探测出口地 ..."
+  local cc=""
+  cc=$(curl -fsS --max-time 5 https://ipapi.co/country/ 2>/dev/null | tr -d ' \r\n' || true)
+  case "$cc" in [A-Z][A-Z]) ;; *) cc="" ;; esac
+  if [ -z "$cc" ]; then
+    cc=$(curl -fsS --max-time 5 'http://ip-api.com/json/?fields=countryCode' 2>/dev/null \
+      | sed -n 's/.*"countryCode"[[:space:]]*:[[:space:]]*"\([A-Z][A-Z]\)".*/\1/p' | head -n 1 || true)
+  fi
+  [ -n "$cc" ] && SNI=$(sni_for_country "$cc")
+  return 0
+}
+
 public_ip() { # $1 = 4|6
   local ip=""
   ip=$(curl -"$1" -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)
@@ -275,17 +323,24 @@ make_link() { # $1 = IP（v6 自动加方括号）
   printf 'tsubasa://%s@%s:%s?%s#%s\n' "$PASSWORD" "$host" "$PORT" "$q" "$NAME"
 }
 
+# 列表模式展示：每个节点一行「序号. 节点名  UDP 端口」，下面 IPv4/IPv6 链接各一行。
+# 当前一台机只有一个节点，列表就一项；以后真做多节点时在这里逐个节点追加即可。
 print_link() { # $1 = 4|6|both，默认 4
   load_state; fill_defaults
   [ -n "$(env_get TSUBASA_PASSWORD)" ] || die "还没有节点，先敲 yb 在菜单 [1] 创建"
   local fam="${1:-4}" ip
+  printf '1. %s  UDP %s\n' "$NAME" "$PORT"
   if [ "$fam" = "4" ] || [ "$fam" = "both" ]; then
     ip=$(public_ip 4); [ -n "$ip" ] || ip="<公网IPv4>"
-    make_link "$ip"
+    printf '   IPv4: %s\n' "$(make_link "$ip")"
   fi
   if [ "$fam" = "6" ] || [ "$fam" = "both" ]; then
     ip=$(public_ip 6)
-    if [ -n "$ip" ]; then make_link "$ip"; else warn "（没探到公网 IPv6，跳过 v6 链接）"; fi
+    if [ -n "$ip" ]; then
+      printf '   IPv6: %s\n' "$(make_link "$ip")"
+    else
+      warn "   IPv6: （没探到公网 IPv6，跳过 v6 链接）"
+    fi
   fi
 }
 
@@ -616,6 +671,7 @@ do_install() {
   [ -n "$keep_pw" ] && PASSWORD="$keep_pw"
   [ -n "$keep_wan" ] && WAN_IF="$keep_wan"
   [ "$LOOK" = "off" ] && LOOK="obfs"
+  detect_sni
   fill_defaults
   validate_state || die "参数校验没过，见上"
 
@@ -631,18 +687,48 @@ do_install() {
   QUIET=0
 }
 
+# 服务运行时长（拿不到就输出空，概览里省略该行）
+svc_uptime() {
+  detect_init >/dev/null 2>&1 || true
+  local pid=""
+  if [ "$INIT" = "openrc" ]; then
+    pid=$(pgrep -f "$BIN" 2>/dev/null | head -n 1)
+  else
+    pid=$(systemctl show "$SVC.service" -p MainPID --value 2>/dev/null)
+  fi
+  case "$pid" in ''|0|*[!0-9]*) return 0 ;; esac
+  ps -o etime= -p "$pid" 2>/dev/null | tr -d ' '
+}
+
+# 运行状态概览：只提炼主要信息，不刷 systemctl status 全量输出
 do_status() {
   as_root
-  detect_init >/dev/null 2>&1 || true
-  if [ "$INIT" = "openrc" ]; then
-    svc_action status 2>/dev/null || true
-    show_logs_tail | tail -n 5
-  else
-    systemctl is-active "$SVC.service" 2>/dev/null || true
-    systemctl status "$SVC.service" --no-pager -n 5 2>/dev/null | head -n 12 || true
+  if ! has_node; then
+    say "节点: 未创建（选 [1] 创建节点）"
+    return 0
   fi
-  ip -4 addr show tsub0 2>/dev/null | head -n 3 || say "(没有 tsub0)"
-  [ -f "$ENV_FILE" ] && print_link 4
+  load_state; fill_defaults
+  local state up addr listen=""
+  if svc_is_active; then state="● 运行中"; else state="○ 已停止"; fi
+  up=$(svc_uptime)
+  addr=$(ip -4 addr show tsub0 2>/dev/null | awk '/inet /{print $2; exit}')
+  if command -v ss >/dev/null 2>&1; then
+    if ss -uln 2>/dev/null | grep -q "[:.]$PORT[[:space:]]"; then
+      listen="（已监听）"
+    else
+      listen="（未监听）"
+    fi
+  fi
+  printf ' 服务: %s\n' "$state"
+  [ -n "$up" ] && printf ' 运行时长: %s\n' "$up"
+  printf ' 节点: %s\n' "${NAME:-?}"
+  printf ' 监听: UDP %s%s\n' "${PORT:-?}" "$listen"
+  printf ' 跳跃: %s\n' "${HOP:-off}"
+  printf ' tsub0: %s\n' "${addr:-无}"
+  printf ' 核心: %s\n' "${CORE_VER:-未知}"
+  say " 最近日志:"
+  show_logs_tail 5
+  print_link 4
   return 0
 }
 
@@ -720,11 +806,16 @@ do_update_script() {
   if [ -x "$YB_BIN" ] && cmp -s "$tmp" "$YB_BIN"; then
     say "脚本已经是最新版（$SCRIPT_VER）"; rm -f "$tmp"; return 0
   fi
+  local new_ver
+  new_ver=$(sed -n 's/^SCRIPT_VER="\(.*\)"/\1/p' "$tmp" | head -n 1)
   [ -f "$YB_BIN" ] && cp -a "$YB_BIN" "$YB_BIN.bak"
   mkdir -p "$(dirname "$YB_BIN")"
   install -m 0755 "$tmp" "$YB_BIN" || { err "替换 $YB_BIN 失败"; rm -f "$tmp"; return 1; }
   rm -f "$tmp"
-  ok "== 脚本已更新，退出后重新敲 yb 生效"
+  # 当前进程跑的还是旧代码，回菜单只会再打开旧版菜单；更新成功直接退出，
+  # 让用户重新敲 yb 进新版。更新失败走上面的 return 回菜单。
+  ok "== 脚本已更新到 ${new_ver:-最新版}，请重新运行 yb"
+  exit 0
 }
 
 # ---- 菜单 ----
@@ -739,7 +830,8 @@ if ! has_node; then printf '未创建'; return 0; fi
 if svc_is_active; then printf '● 运行中'; else printf '○ 已停止'; fi
 }
 
-# 状态头按移动端窄屏排：每项一行，不超宽
+# 状态头按移动端窄屏排：每项一行，只到服务状态为止；
+# 节点/端口/跳跃/伪装/SNI/开关等详情在菜单 [9] 查看当前配置里完整显示
 menu_header() {
 load_state
 clear 2>/dev/null || true
@@ -750,16 +842,7 @@ printf ' 系统: %s\n' "$(os_name)"
 printf ' 脚本: %s\n' "$SCRIPT_VER"
 printf ' 核心: %s\n' "${CORE_VER:-未安装}"
 printf ' 服务: %s\n' "$(svc_state)"
-if has_node; then
-printf ' 节点: %s\n' "${NAME:-?}"
-printf ' UDP: %s\n' "${PORT:-?}"
-printf ' 跳跃: %s\n' "${HOP:-off}"
-printf ' 伪装: %s\n' "${LOOK:-?}"
-printf ' SNI: %s\n' "${SNI:-?}"
-printf ' FEC: %s\n' "$FEC"
-printf ' streams: %s\n' "$STREAMS"
-printf ' multi: %s\n' "$MULTI"
-else
+if ! has_node; then
 say " 节点: 未创建"
 say " 选 [1] 创建节点"
 fi
@@ -781,7 +864,7 @@ REPLY_VAL="${ans:-$cur}"
 }
 
 # 创建/重装节点：只问节点名（回车随机/保留原名），其余全默认
-# （随机高位端口/跳跃、quic 伪装、默认 SNI、随机密钥、默认网卡；
+# （随机高位端口/跳跃、quic 伪装、按出口地自动选 SNI、随机密钥、默认网卡；
 #  重装时沿用现有配置）。创建后在菜单 [3] 改配置、[4] 开关自行调整。
 # 成功后直接打印分享链接方便复制
 menu_install_wizard() {
@@ -823,10 +906,9 @@ say "改完自动重启验证，失败自动还原"
 say " [1] 节点名"
 say " [2] UDP 端口"
 say " [3] 端口跳跃"
-say " [4] 伪装域名 SNI"
-say " [5] 伪装 quic/obfs"
-say " [6] 重置密钥"
-say " [7] WAN 网卡"
+say " [4] 伪装 quic/obfs"
+say " [5] 重置密钥"
+say " [6] WAN 网卡"
 say " ────────────────────"
 say " [0] 返回上一级"
 printf '请选择: '
@@ -836,15 +918,14 @@ case "$c" in
 1) ask "新节点名" "$NAME"; NAME="$REPLY_VAL"; apply_change "节点名";;
 2) ask "新 UDP 端口" "$PORT"; PORT="$REPLY_VAL"; apply_change "端口";;
 3) ask "新跳跃范围（off 关闭）" "$HOP"; HOP="$REPLY_VAL"; apply_change "端口跳跃";;
-4) ask "新 SNI 域名" "$SNI"; SNI="$REPLY_VAL"; apply_change "SNI";;
-5) if [ "$LOOK" = "quic" ];  then LOOK="obfs"; else LOOK="quic"; fi
+4) if [ "$LOOK" = "quic" ];  then LOOK="obfs"; else LOOK="quic"; fi
 say "伪装切换为: $LOOK"; apply_change "伪装";;
-6) warn "重置密钥后旧分享链接立即失效，客户端要换新链接"
+5) warn "重置密钥后旧分享链接立即失效，客户端要换新链接"
 printf '回车随机生成，或输入新密钥: '
 local pw; read -r pw || pw=""
 if [ -n "$pw" ];  then PASSWORD="$pw"; else PASSWORD=$(od -An -tx1 -N12 /dev/urandom | tr -d ' \n'); fi
 apply_change "密钥" && print_link both;;
-7) ask "WAN 网卡" "$WAN_IF"; WAN_IF="$REPLY_VAL"; apply_change "WAN 网卡";;
+6) ask "WAN 网卡" "$WAN_IF"; WAN_IF="$REPLY_VAL"; apply_change "WAN 网卡";;
 0) return 0;;
 *) warn "没这个选项: $c";;
 esac
@@ -856,8 +937,6 @@ menu_toggles() {
 require_installed || return 0
 while true; do
 menu_header
-say "gateway 是节点模式核心"
-say "不提供开关"
 printf ' [1] FEC 前向纠错 当前: %s\n' "$FEC"
 printf ' [2] streams 流式 当前: %s\n' "$STREAMS"
 printf ' [3] multi 多路径 当前: %s\n' "$MULTI"
@@ -918,7 +997,7 @@ svc_action start && wait_service \
 && ok "== 服务已启动" || err "启动后服务异常，看 [8] 日志"
 fi;;
 status) do_status;;
-logs) say "实时日志（Ctrl+C 退出）:"; show_logs_follow;;
+logs) say "实时日志（Ctrl+C 返回菜单）:"; show_logs_follow;;
 esac
 }
 
@@ -959,7 +1038,7 @@ case "$c" in
 5) menu_service restart;;
 6) menu_service toggle;;
 7) menu_service status;;
-8) menu_service logs;;
+8) menu_service logs; continue;;
 9) menu_show_config;;
 10) do_update_core;;
 11) do_update_script;;

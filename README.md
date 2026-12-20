@@ -20,7 +20,7 @@ Alpine（默认只有 ash，先装 bash 和 curl）：
 apk add --no-cache bash curl && curl -fsSL https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh | bash
 ```
 
-进菜单后选 [1] 创建节点：只问节点名（回车随机生成），其余全默认（随机高位端口/跳跃、quic 伪装、默认 SNI、随机密钥、默认网卡），核心在创建时才下载官方最新版；创建成功直接打印分享链接，之后可在菜单 [3] 改配置、[4] 开关自行调整。之后敲快捷命令进管理菜单：
+进菜单后选 [1] 创建节点：只问节点名（回车随机生成），其余全默认（随机高位端口/跳跃、quic 伪装、按出口地自动探测选 SNI、随机密钥、默认网卡），核心在创建时才下载官方最新版；创建成功直接打印分享链接，之后可在菜单 [3] 改配置、[4] 开关自行调整。之后敲快捷命令进管理菜单：
 
 ```bash
 sudo yb
@@ -34,13 +34,13 @@ curl -fsSL https://raw.githubusercontent.com/troublessh/yb-node-install/main/yam
 
 ## 菜单
 
-菜单按移动端窄屏排版：状态头每项一行，每个选项独立一行。未创建节点时状态头显示「未创建」，需节点的功能会提示先选 [1] 创建。
+菜单按移动端窄屏排版：状态头每项一行、只显示系统 / 脚本 / 核心 / 服务状态，每个选项独立一行；节点 / 端口 / 跳跃 / 伪装 / SNI / 开关等详情在 [9] 查看当前配置里完整显示。未创建节点时状态头显示「未创建」，需节点的功能会提示先选 [1] 创建。
 
 | 分组 | 功能 |
 | --- | --- |
-| 节点管理 | [1] 创建 / 重装节点（只问节点名、回车随机，其余全默认，成功打印分享链接） · [2] 查看分享链接（IPv4 + IPv6） · [3] 修改节点配置（节点名 / 端口 / 跳跃含关闭 / SNI / 伪装 quic↔obfs / 重置密钥 / WAN 网卡） · [4] 功能开关（FEC / streams / multi） |
-| 服务控制 | [5] 重启 · [6] 停止 / 启动 · [7] 运行状态 · [8] 实时日志 |
-| 配置与更新 | [9] 查看当前配置（密钥打码） · [10] 更新核心（查官方最新版，sha256 校验，失败回滚） · [11] 更新脚本 |
+| 节点管理 | [1] 创建 / 重装节点（只问节点名、回车随机，其余全默认，成功打印分享链接） · [2] 查看分享链接（列表模式：节点名 + UDP 端口一行，IPv4 / IPv6 链接各一行） · [3] 修改节点配置（节点名 / 端口 / 跳跃含关闭 / 伪装 quic↔obfs / 重置密钥 / WAN 网卡；SNI 按出口地自动选定，不提供手动配置） · [4] 功能开关（FEC / streams / multi） |
+| 服务控制 | [5] 重启 · [6] 停止 / 启动 · [7] 运行状态概览（状态 / 时长 / 监听 / tsub0 / 最近日志） · [8] 实时日志（Ctrl+C 返回菜单） |
+| 配置与更新 | [9] 查看当前配置（密钥打码） · [10] 更新核心（查官方最新版，sha256 校验，失败回滚） · [11] 更新脚本（成功后自动退出，重新敲 `yb` 进新版） |
 | 核心管理 | [12] 卸载节点（二次确认，连 ufw 放行和快捷命令一起清） |
 
 改配置不重新下载二进制：改前备份，重启后验证 `tsub0`，起不来自动还原旧配置。
@@ -52,20 +52,22 @@ curl -fsSL https://raw.githubusercontent.com/troublessh/yb-node-install/main/yam
 | `--name NAME` | 节点名（分享链接 `#` 后面）；菜单向导可自定义或回车随机生成 | hostname |
 | `--port N` | UDP 监听端口 | 随机高位端口（40000-59999） |
 | `--hop A-B` | 端口跳跃范围，`off` 关闭 | 与端口同千位段的高位范围 |
-| `--sni NAME` | 握手伪装域名（`look-site`） | `www.cloudflare.com` |
+| `--sni NAME` | 握手伪装域名高级覆盖（菜单不暴露） | 创建时按出口地自动探测选定，探测失败兜底 `www.cloudflare.com` |
 | `--look quic / obfs` | 握手伪装；`obfs`（旧值 `off` 同义）走 `-obfs -obfs-prefix none` | `quic` |
 | `--password PW` | 连接密钥 | 随机生成（重跑保留） |
 | `--wan-if IF` | WAN 网卡 | 默认路由网卡 |
-| `--status` / `--link` / `--uninstall` | 查状态 / 打印链接（v4+v6） / 卸载 | |
+| `--status` / `--link` / `--uninstall` | 查状态 / 打印链接列表（节点名 + 端口，v4/v6 各一行） / 卸载 | |
 
-重跑是幂等的：没显式给的参数和密钥沿用上一次的值，已装节点的旧端口不会被强制改成高位端口。安装过程只有一行动态进度（检查系统 / 下载核心 / 校验 / 启动服务），不刷屏，失败才报错。功能开关（FEC / streams / multi）默认全开，在菜单 [4] 里切换；`-gateway` 是节点模式核心，不提供开关。
+重跑是幂等的：没显式给的参数和密钥沿用上一次的值，已装节点的旧端口不会被强制改成高位端口。安装过程只有一行动态进度（检查系统 / 探测出口地 / 下载核心 / 校验 / 启动服务），不刷屏，失败才报错。功能开关（FEC / streams / multi）默认全开，在菜单 [4] 里切换。
+
+SNI 自动探测：创建新节点时查公网出口国家（ipapi.co，失败换 ip-api.com，5 秒超时），按内置候选表选当地常见大站域名——US `www.microsoft.com`、CA `www.cbc.ca`、GB `www.bbc.co.uk`、DE `www.telekom.de`、FR `www.orange.fr`、NL `www.kpn.com`、CH `www.swisscom.ch`、SE `www.svt.se`、JP `www.sony.co.jp`、HK `www.mtr.com.hk`、TW `www.cht.com.tw`、SG `www.singtel.com`、KR `www.naver.com`、AU `www.telstra.com.au`、IN `www.airtel.in`、BR `www.globo.com`；未收录或探测失败兜底 `www.cloudflare.com`，不阻塞创建。结果写进 env，分享链接带 `sni` 参数；已有节点重装不重新探测、沿用原 SNI。当前 SNI 在菜单 [9] 查看。
 
 ## 它做什么
 
 - 查官方最新 Release，下载 `tsubasa-<版本>-linux-<架构>.tar.gz`，用官方 `SHA256SUMS-<版本>` 校验，取出 `tsubasa-tun` 装到 `/usr/local/bin/tsubasa-tun`（旧版备份为 `.bak`）
 - 写 `/etc/tsubasa/tun.env`（600）：密钥 + 启动 flags + 端口 / 跳跃 / SNI / 伪装 / 网卡 / 节点名 / 开关 / 核心版本，作为唯一状态源
 - 安装服务单元（systemd：`tsubasa-tun.service`；Alpine/OpenRC：`/etc/init.d/tsubasa-tun`，supervise-daemon 守护、日志落 `/var/log/tsubasa-tun.log`、开机自启）与 `/usr/local/bin/tsubasa-net.sh`（iptables 端口跳跃 REDIRECT + tsub0 FORWARD 放行，规则写入后回读校验，缺 xt_REDIRECT 等模块会明确报错而不是静默失败）
-- 启动并等 `tsub0` 起来；菜单创建成功后直接打印分享链接，也可在菜单 [2] 查看（IPv4 + IPv6）
+- 启动并等 `tsub0` 起来；菜单创建成功后直接打印分享链接列表，也可在菜单 [2] 查看（列表模式：第一行节点名 + UDP 端口，IPv4 / IPv6 链接各一行）
 - ufw 已启用时自动放行端口（Alpine 无 ufw，自动跳过）；卸载时同步删除放行规则、服务单元、日志和快捷命令
 - 把脚本自身装为快捷命令 `/usr/local/bin/yb`
 
