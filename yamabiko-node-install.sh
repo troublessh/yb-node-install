@@ -30,7 +30,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.3.4"
+SCRIPT_VER="2.3.6"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -46,7 +46,11 @@ NETSH="$ROOT_PREFIX/usr/local/bin/tsubasa-net.sh"
 YB_BIN="$ROOT_PREFIX/usr/local/bin/yb"
 SVC="tsubasa-tun"
 INIT=""  # systemd | openrc，detect_init 填充
-TUN_ADDR="10.9.0.1/24"
+# TUN 双地址（v4+v6）：官方核心 300.04 起支持内层 IPv6 路由，-gateway 对 v6
+# 网段自己做转发+masquerade（ip6tables/nft），脚本不额外下 v6 规则。
+# 已有节点纯更新脚本不碰运行中的配置；重装/改配置/开关/更新核心重写 flags
+# 时自动补上 v6 地址（旧核心不支持双地址时会启动失败并走回滚还原）
+TUN_ADDR="10.9.0.1/24,fd09::1/64"
 
 # ---- 全局状态（env 文件是唯一状态源，load_state 把它读进这些变量） ----
 NAME=""; PORT=""; HOP=""; SNI=""; LOOK=""; PASSWORD=""; WAN_IF=""
@@ -434,6 +438,7 @@ write_netsh() {
   cat > "$NETSH" <<EOF || return 1
 #!/bin/sh
 # tsubasa-net: 端口跳跃重定向 + tsub0 FORWARD 放行（幂等；由 yamabiko-node-install.sh 生成）
+# 只管 IPv4：跳跃 REDIRECT 是 v4 的，v6 入站直达监听端口；内层 v6 转发/masquerade 由核心 gateway 自己下 ip6tables 规则
 PORT=$PORT
 HOP="$hopt"
 WAN_IF="$WAN_IF"
@@ -626,6 +631,8 @@ ensure_deps() {
   local need=()
   command -v curl >/dev/null 2>&1 || need+=(curl ca-certificates)
   command -v iptables >/dev/null 2>&1 || need+=(iptables)
+  # 核心 gateway 给内层 v6 做 masquerade 要用 ip6tables（与 iptables 同包）
+  command -v ip6tables >/dev/null 2>&1 || need+=(iptables)
   command -v ip >/dev/null 2>&1 || need+=(iproute2)
   command -v tar >/dev/null 2>&1 || need+=(tar)
   # Alpine 上脚本自身靠 bash 跑（默认只有 ash），顺带保证 bash 在
@@ -712,6 +719,9 @@ do_status() {
   if svc_is_active; then state="● 运行中"; else state="○ 已停止"; fi
   up=$(svc_uptime)
   addr=$(ip -4 addr show tsub0 2>/dev/null | awk '/inet /{print $2; exit}')
+  local addr6
+  addr6=$(ip -6 addr show tsub0 2>/dev/null | awk '/inet6 / && $2 !~ /^fe80/{print $2; exit}')
+  [ -n "$addr6" ] && addr="${addr:-无} / $addr6"
   if command -v ss >/dev/null 2>&1; then
     if ss -uln 2>/dev/null | grep -q "[:.]$PORT[[:space:]]"; then
       listen="（已监听）"
@@ -893,8 +903,10 @@ print_link both
 apply_change() {
 if apply_with_rollback; then
 ok "== $1 已生效（服务已重启验证）"
+return 0
 else
 err "== $1 没生效，已还原旧配置"
+return 1
 fi
 }
 
@@ -939,14 +951,18 @@ while true; do
 menu_header
 printf ' [1] FEC 前向纠错 当前: %s\n' "$FEC"
 printf ' [2] streams 流式 当前: %s\n' "$STREAMS"
-printf ' [3] multi 多路径 当前: %s\n' "$MULTI"
+printf ' [3] multi 多客户端 当前: %s\n' "$MULTI"
 say " ────────────────────"
 say " [0] 返回上一级"
 printf '请选择（切换开/关）: '
 local c; read -r c || return 0
 load_state; fill_defaults
 case "$c" in
-1) [ "$FEC" = "on" ] && FEC="off" || FEC="on"; apply_change "FEC=$FEC";;
+1) [ "$FEC" = "on" ] && FEC="off" || FEC="on"
+if apply_change "FEC=$FEC"; then
+warn "注意: fec 必须两端一致，分享链接不带 fec"
+warn "客户端 fec 需同步开关，请重新导入链接或改客户端配置"
+fi;;
 2) [ "$STREAMS" = "on" ] && STREAMS="off" || STREAMS="on"; apply_change "streams=$STREAMS";;
 3) [ "$MULTI" = "on" ] && MULTI="off" || MULTI="on"; apply_change "multi=$MULTI";;
 0) return 0;;
@@ -966,9 +982,12 @@ printf ' 端口跳跃: %s\n' "$HOP"
 printf ' 伪装: %s\n' "$LOOK"
 printf ' SNI: %s\n' "$SNI"
 printf ' WAN 网卡: %s\n' "$WAN_IF"
+local tun_addr
+tun_addr=$(env_get TSUBASA_FLAGS | sed -n 's/.*-tun-addr \([^ ]*\).*/\1/p')
+printf ' tun 地址: %s\n' "${tun_addr:-$TUN_ADDR}"
 printf ' FEC: %s\n' "$FEC"
 printf ' streams: %s\n' "$STREAMS"
-printf ' multi: %s\n' "$MULTI"
+printf ' multi 多客户端: %s\n' "$MULTI"
 printf ' 核心版本: %s\n' "${CORE_VER:-未知}"
 local masked="${PASSWORD:0:4}****"
 printf ' 密钥: %s\n' "$masked"

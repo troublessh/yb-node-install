@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/troublessh/yb-node-install/main/yam
 
 | 分组 | 功能 |
 | --- | --- |
-| 节点管理 | [1] 创建 / 重装节点（只问节点名、回车随机，其余全默认，成功打印分享链接） · [2] 查看分享链接（列表模式：节点名 + UDP 端口一行，IPv4 / IPv6 链接各一行） · [3] 修改节点配置（节点名 / 端口 / 跳跃含关闭 / 伪装 quic↔obfs / 重置密钥 / WAN 网卡；SNI 按出口地自动选定，不提供手动配置） · [4] 功能开关（FEC / streams / multi） |
+| 节点管理 | [1] 创建 / 重装节点（只问节点名、回车随机，其余全默认，成功打印分享链接） · [2] 查看分享链接（列表模式：节点名 + UDP 端口一行，IPv4 / IPv6 链接各一行） · [3] 修改节点配置（节点名 / 端口 / 跳跃含关闭 / 伪装 quic↔obfs / 重置密钥 / WAN 网卡；SNI 按出口地自动选定，不提供手动配置） · [4] 功能开关（FEC / streams / multi 多客户端） |
 | 服务控制 | [5] 重启 · [6] 停止 / 启动 · [7] 运行状态概览（状态 / 时长 / 监听 / tsub0 / 最近日志） · [8] 实时日志（Ctrl+C 返回菜单） |
 | 配置与更新 | [9] 查看当前配置（密钥打码） · [10] 更新核心（查官方最新版，sha256 校验，失败回滚） · [11] 更新脚本（成功后自动退出，重新敲 `yb` 进新版） |
 | 核心管理 | [12] 卸载节点（二次确认，连 ufw 放行和快捷命令一起清） |
@@ -58,9 +58,20 @@ curl -fsSL https://raw.githubusercontent.com/troublessh/yb-node-install/main/yam
 | `--wan-if IF` | WAN 网卡 | 默认路由网卡 |
 | `--status` / `--link` / `--uninstall` | 查状态 / 打印链接列表（节点名 + 端口，v4/v6 各一行） / 卸载 | |
 
-重跑是幂等的：没显式给的参数和密钥沿用上一次的值，已装节点的旧端口不会被强制改成高位端口。安装过程只有一行动态进度（检查系统 / 探测出口地 / 下载核心 / 校验 / 启动服务），不刷屏，失败才报错。功能开关（FEC / streams / multi）默认全开，在菜单 [4] 里切换。
+重跑是幂等的：没显式给的参数和密钥沿用上一次的值，已装节点的旧端口不会被强制改成高位端口。安装过程只有一行动态进度（检查系统 / 探测出口地 / 下载核心 / 校验 / 启动服务），不刷屏，失败才报错。功能开关（FEC / streams / multi）默认全开，在菜单 [4] 里切换。其中 multi 是多客户端（一个节点服务多个客户端），不是多路径。注意 FEC 必须两端一致，分享链接不带 fec：在菜单 [4] 切换 FEC 后，客户端 fec 需同步开关，请重新导入链接或改客户端配置。
 
 SNI 自动探测：创建新节点时查公网出口国家（ipapi.co，失败换 ip-api.com，5 秒超时），按内置候选表选当地常见大站域名——US `www.microsoft.com`、CA `www.cbc.ca`、GB `www.bbc.co.uk`、DE `www.telekom.de`、FR `www.orange.fr`、NL `www.kpn.com`、CH `www.swisscom.ch`、SE `www.svt.se`、JP `www.sony.co.jp`、HK `www.mtr.com.hk`、TW `www.cht.com.tw`、SG `www.singtel.com`、KR `www.naver.com`、AU `www.telstra.com.au`、IN `www.airtel.in`、BR `www.globo.com`；未收录或探测失败兜底 `www.cloudflare.com`，不阻塞创建。结果写进 env，分享链接带 `sni` 参数；已有节点重装不重新探测、沿用原 SNI。当前 SNI 在菜单 [9] 查看。
+
+## IPv6
+
+服务端 TUN 用双地址 `10.9.0.1/24,fd09::1/64`，启用内层 IPv6 路由（官方核心 300.04 起支持，本脚本装的始终是官方最新版）：`-gateway` 对 v6 网段自己做转发 + masquerade（ip6tables/nft），脚本不额外下 v6 规则；端口跳跃 REDIRECT 只管 IPv4，v6 入站直达监听端口。分享链接不带 IPv6 路由配置，yamabiko 客户端要手动加：
+
+```toml
+route.ipv6 = "tunnel"
+tun-addr = "10.9.0.2/24,fd09::2/64"
+```
+
+已有节点纯更新脚本不会动运行中的配置；重装、改配置、切换开关或更新核心重写 flags 时会自动补上 v6 双地址（会重启服务），之后客户端加上面两行即可走 v6。当前 tun 地址在菜单 [9] 查看。
 
 ## 它做什么
 
@@ -74,7 +85,7 @@ SNI 自动探测：创建新节点时查公网出口国家（ipapi.co，失败�
 ## 要求
 
 - Debian / Ubuntu + systemd，或 Alpine + OpenRC，root 运行
-- 内核支持 TUN（`/dev/net/tun`）和 iptables（端口跳跃需要 xt_REDIRECT / multiport 模块）
+- 内核支持 TUN（`/dev/net/tun`）和 iptables / ip6tables（端口跳跃需要 xt_REDIRECT / multiport 模块；内层 v6 masquerade 由核心用 ip6tables 下规则）
 - 容器环境请用 docker 方案，不用本脚本（脚本会检测 init，既不是 systemd 也不是真正在跑的 OpenRC 就报错退出）
 
 ## 卸载
