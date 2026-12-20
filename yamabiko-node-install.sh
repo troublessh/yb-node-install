@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 # yamabiko-node-install.sh — tsubasa (Yamabiko) 节点一键安装 + 菜单管理
 #
+# 支持: Debian / Ubuntu（systemd）与 Alpine（OpenRC）。核心是静态链接二进制，
+#       glibc / musl 都能直接跑。
+#
 # 用法:
-#   curl -fsSL <本脚本 raw 地址> | sudo bash   # 只装脚本 + yb 快捷命令，装完自动进菜单，
-#                                              # 在菜单 [1] 手动创建节点（不自动建节点）
+#   curl -fsSL <本脚本 raw 地址> | sudo bash   # Debian/Ubuntu: 只装脚本 + yb 快捷命令，
+#                                              # 装完自动进菜单，在菜单 [1] 手动创建节点
+#   apk add --no-cache bash curl && curl -fsSL <本脚本 raw 地址> | bash
+#                                              # Alpine 同上（默认只有 ash，先装 bash）
 #   sudo yb                                    # 管理菜单（移动端单列排版）
 #   bash yamabiko-node-install.sh [选项]        # 带参数 -> 一键创建节点（兼容旧用法）
 #   bash yamabiko-node-install.sh --status | --link | --uninstall
 #
 # 选项:
 #   --name NAME       节点名（分享链接 # 后面），默认沿用已装的或 hostname；
-#                     菜单向导里可自定义或回车随机生成
+#                     菜单创建时只问节点名（回车随机），其余全默认，
+#                     创建后在菜单 [3]/[4] 自行调整
 #   --port N          UDP 监听端口，默认随机高位端口（40000-59999）
 #   --hop A-B         端口跳跃范围，默认与端口同千位段的高位范围；--hop off 关闭
 #   --sni NAME        握手伪装域名（look quic 的 look-site），默认 www.cloudflare.com
@@ -24,7 +30,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.1.0"
+SCRIPT_VER="2.3.0"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -32,11 +38,14 @@ SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/
 ROOT_PREFIX="${YB_TEST_ROOT:-}"
 ENV_DIR="$ROOT_PREFIX/etc/tsubasa"
 ENV_FILE="$ENV_DIR/tun.env"
-UNIT="$ROOT_PREFIX/etc/systemd/system/tsubasa-tun.service"
+UNIT_SYSTEMD="$ROOT_PREFIX/etc/systemd/system/tsubasa-tun.service"
+UNIT_OPENRC="$ROOT_PREFIX/etc/init.d/tsubasa-tun"
+LOG_FILE="$ROOT_PREFIX/var/log/tsubasa-tun.log"  # OpenRC 日志文件（systemd 走 journal）
 BIN="$ROOT_PREFIX/usr/local/bin/tsubasa-tun"
 NETSH="$ROOT_PREFIX/usr/local/bin/tsubasa-net.sh"
 YB_BIN="$ROOT_PREFIX/usr/local/bin/yb"
-SVC="tsubasa-tun.service"
+SVC="tsubasa-tun"
+INIT=""  # systemd | openrc，detect_init 填充
 TUN_ADDR="10.9.0.1/24"
 
 # ---- 全局状态（env 文件是唯一状态源，load_state 把它读进这些变量） ----
@@ -52,15 +61,113 @@ else
 fi
 # QUIET=1 时 say/ok/warn 全部静默（安装过程不刷屏），只有 err 还出声
 QUIET=0
+# 安装进度：一行动态更新（终端里 \r 覆写同一行，不刷屏）；
+# 非终端（日志/管道）时每步一行。err/die 前自动清掉进度行
+PROGRESS_ACTIVE=0
+progress() {
+  if [ -t 1 ]; then
+    printf '\r\033[K%s' "$1"
+    PROGRESS_ACTIVE=1
+  else
+    printf '%s\n' "$1"
+  fi
+}
+progress_clear() {
+  if [ "$PROGRESS_ACTIVE" = "1" ] && [ -t 1 ]; then printf '\r\033[K'; fi
+  PROGRESS_ACTIVE=0
+}
 say()  { [ "$QUIET" = "1" ] || printf '%s\n' "$*"; }
 ok()   { [ "$QUIET" = "1" ] || printf '%s%s%s\n' "$C_OK" "$*" "$C_RST"; }
 warn() { [ "$QUIET" = "1" ] || printf '%s%s%s\n' "$C_WARN" "$*" "$C_RST"; }
-err()  { printf '%s%s%s\n' "$C_ERR" "$*" "$C_RST" >&2; }
+err()  { progress_clear; printf '%s%s%s\n' "$C_ERR" "$*" "$C_RST" >&2; }
 die()  { err "错误: $*"; exit 1; }
 
 as_root() {
   [ -n "$ROOT_PREFIX" ] && return 0
   [ "$(id -u)" -eq 0 ] || die "需要 root 运行（sudo bash $0，或装好后 sudo yb）"
+}
+
+# ---- init 检测与服务控制抽象（systemd / OpenRC） ----
+# YB_TEST_INIT 仅供本地干跑测试强制指定，正常使用不要设
+detect_init() {
+  [ -n "$INIT" ] && return 0
+  case "${YB_TEST_INIT:-}" in
+    systemd|openrc) INIT="$YB_TEST_INIT"; return 0 ;;
+  esac
+  if [ -f "$ROOT_PREFIX/etc/alpine-release" ] && [ -e "$ROOT_PREFIX/sbin/openrc-run" ]; then
+    # /run/openrc/softlevel 存在才说明 OpenRC 真在跑（防容器里装了 openrc 包的假阳性）
+    if [ -n "$ROOT_PREFIX" ] || [ -e /run/openrc/softlevel ]; then
+      INIT="openrc"; return 0
+    fi
+  fi
+  if [ -d "$ROOT_PREFIX/run/systemd/system" ] || { [ -z "$ROOT_PREFIX" ] && [ -d /run/systemd/system ]; }; then
+    INIT="systemd"; return 0
+  fi
+  return 1
+}
+
+require_init() {
+  detect_init || die "不支持的系统：需要 systemd（Debian/Ubuntu）或 OpenRC（Alpine），容器环境请用 docker 方案"
+}
+
+unit_path() {
+  detect_init >/dev/null 2>&1 || true
+  if [ "$INIT" = "openrc" ]; then printf '%s' "$UNIT_OPENRC"; else printf '%s' "$UNIT_SYSTEMD"; fi
+}
+
+# svc_action start|stop|restart|status|enable|disable|daemon-reload
+svc_action() {
+  detect_init >/dev/null 2>&1 || true
+  if [ "$INIT" = "openrc" ]; then
+    case "$1" in
+      enable)  rc-update add "$SVC" default >/dev/null 2>&1 ;;
+      disable) rc-update del "$SVC" default >/dev/null 2>&1 ;;
+      daemon-reload) return 0 ;;
+      restart) rc-service "$SVC" restart 2>/dev/null || rc-service "$SVC" start ;;
+      *)       rc-service "$SVC" "$1" ;;
+    esac
+  else
+    case "$1" in
+      enable)  systemctl enable "$SVC.service" >/dev/null 2>&1 ;;
+      disable) systemctl disable "$SVC.service" >/dev/null 2>&1 ;;
+      daemon-reload) systemctl daemon-reload ;;
+      *)       systemctl "$1" "$SVC.service" ;;
+    esac
+  fi
+}
+
+svc_is_active() {
+  detect_init >/dev/null 2>&1 || true
+  if [ "$INIT" = "openrc" ]; then
+    rc-service "$SVC" status >/dev/null 2>&1
+  else
+    systemctl is-active --quiet "$SVC.service" 2>/dev/null
+  fi
+}
+
+show_logs_tail() { # 最近 20 行
+  detect_init >/dev/null 2>&1 || true
+  if [ "$INIT" = "openrc" ]; then
+    [ -f "$LOG_FILE" ] && tail -n 20 "$LOG_FILE" || say "(还没有日志文件 $LOG_FILE)"
+  else
+    journalctl -u "$SVC.service" -n 20 --no-pager 2>/dev/null || true
+  fi
+}
+
+show_logs_follow() {
+  detect_init >/dev/null 2>&1 || true
+  if [ "$INIT" = "openrc" ]; then
+    touch "$LOG_FILE" 2>/dev/null || true
+    tail -n 20 -f "$LOG_FILE" || true
+  else
+    journalctl -u "$SVC.service" -f --no-pager || true
+  fi
+}
+
+log_hint() {
+  detect_init >/dev/null 2>&1 || true
+  if [ "$INIT" = "openrc" ]; then printf 'tail -f %s' "$LOG_FILE"
+  else printf 'journalctl -u %s.service' "$SVC"; fi
 }
 
 pause_key() {
@@ -207,17 +314,17 @@ download_core() {
   sums="SHA256SUMS-$ver"
   base="https://github.com/$UPSTREAM_REPO/releases/download/$tag"
   tmp=$(mktemp -d) || return 1
-  say "== 下载官方核心 $tag（$archive）"
+  progress "安装中: 下载核心 $tag ..."
   if ! curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp/$archive" "$base/$archive"; then
     err "下载失败: $base/$archive"; rm -rf "$tmp"; return 1
   fi
   if ! curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp/$sums" "$base/$sums"; then
     err "下载官方校验文件失败: $base/$sums"; rm -rf "$tmp"; return 1
   fi
+  progress "安装中: 校验核心 sha256 ..."
   if ! (cd "$tmp" && sha256sum -c --ignore-missing "$sums" >/dev/null 2>&1); then
     err "sha256 校验失败（与官方 $sums 不一致），已中止"; rm -rf "$tmp"; return 1
   fi
-  ok "== sha256 校验通过（官方 $sums）"
   if ! tar -xzf "$tmp/$archive" -C "$tmp"; then
     err "解压失败: $archive"; rm -rf "$tmp"; return 1
   fi
@@ -232,7 +339,6 @@ download_core() {
     err "安装二进制失败"; rm -rf "$tmp"; return 1; }
   rm -rf "$tmp"
   CORE_VER="$tag"
-  say "== 核心已装: $("$BIN" -version 2>/dev/null | head -n 1 || echo "$tag")"
   return 0
 }
 
@@ -262,7 +368,7 @@ YAMABIKO_STREAMS=$STREAMS
 YAMABIKO_MULTI=$MULTI
 YAMABIKO_CORE_VERSION=$CORE_VER
 EOF
-  )
+  ) || return 1
   chmod 600 "$ENV_FILE"
 }
 
@@ -270,25 +376,59 @@ write_netsh() {
   local hopt=""
   [ "$HOP" = "off" ] || hopt="${HOP/-/:}"
   mkdir -p "$(dirname "$NETSH")"
-  cat > "$NETSH" <<EOF
+  cat > "$NETSH" <<EOF || return 1
 #!/bin/sh
 # tsubasa-net: 端口跳跃重定向 + tsub0 FORWARD 放行（幂等；由 yamabiko-node-install.sh 生成）
 PORT=$PORT
 HOP="$hopt"
 WAN_IF="$WAN_IF"
+fail=0
 if [ -n "\$HOP" ]; then
   iptables -t nat -C PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null \\
     || iptables -t nat -A PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT"
+  # 回读校验：精简内核/容器可能缺 xt_REDIRECT、multiport 模块，规则会静默写不进去
+  iptables -t nat -C PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null \\
+    || { echo "tsubasa-net: 端口跳跃 REDIRECT 规则写入失败（内核可能缺 xt_REDIRECT/multiport 模块）" >&2; fail=1; }
 fi
 iptables -C FORWARD -i tsub0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i tsub0 -j ACCEPT
 iptables -C FORWARD -o tsub0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 2 -o tsub0 -j ACCEPT
+iptables -C FORWARD -i tsub0 -j ACCEPT 2>/dev/null \\
+  || { echo "tsubasa-net: FORWARD 放行规则写入失败" >&2; fail=1; }
+exit \$fail
 EOF
   chmod 755 "$NETSH"
 }
 
 write_unit() {
-  mkdir -p "$(dirname "$UNIT")"
-  cat > "$UNIT" <<EOF
+  detect_init >/dev/null 2>&1 || true
+  local unit; unit=$(unit_path)
+  mkdir -p "$(dirname "$unit")"
+  if [ "$INIT" = "openrc" ]; then
+    mkdir -p "$(dirname "$LOG_FILE")"
+    cat > "$unit" <<EOF || return 1
+#!/sbin/openrc-run
+# tsubasa TUN VPN (Yamabiko node $NAME) — 由 yamabiko-node-install.sh 生成
+description="tsubasa TUN VPN (Yamabiko node $NAME)"
+supervisor="supervise-daemon"
+respawn_delay=5
+output_log="$LOG_FILE"
+error_log="$LOG_FILE"
+command="/bin/sh"
+command_args="-c 'set -a; . $ENV_FILE; exec $BIN \\\$TSUBASA_FLAGS'"
+
+depend() {
+	need net
+	after firewall
+}
+
+start_pre() {
+	$NETSH
+}
+EOF
+    chmod 755 "$unit"
+    return 0
+  fi
+  cat > "$unit" <<EOF || return 1
 [Unit]
 Description=tsubasa TUN VPN (Yamabiko node $NAME)
 Documentation=https://github.com/AFK-in-RL/tsubasa
@@ -330,7 +470,7 @@ ufw_allow() {
 wait_service() { # 等服务 active 且 tsub0 出现，最多约 15 秒
   local i
   for i in $(seq 1 30); do
-    if systemctl is-active --quiet "$SVC" 2>/dev/null && ip link show tsub0 >/dev/null 2>&1; then
+    if svc_is_active && ip link show tsub0 >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.5
@@ -342,15 +482,17 @@ wait_service() { # 等服务 active 且 tsub0 出现，最多约 15 秒
 apply_config() {
   validate_state || return 1
   write_env && write_netsh && write_unit || return 1
-  systemctl daemon-reload || return 1
-  systemctl enable "$SVC" >/dev/null 2>&1 || true
-  systemctl restart "$SVC" || return 1
+  svc_action daemon-reload || return 1
+  svc_action enable || true
+  progress "安装中: 启动服务 ..."
+  svc_action restart || return 1
   if ! wait_service; then
     err "服务没起来，最近日志:"
-    journalctl -u "$SVC" -n 20 --no-pager >&2 2>/dev/null || true
+    show_logs_tail >&2
     return 1
   fi
   ufw_allow
+  progress_clear
   return 0
 }
 
@@ -360,19 +502,21 @@ apply_with_rollback() {
   bak=$(mktemp -d) || return 1
   [ -f "$ENV_FILE" ] && cp -a "$ENV_FILE" "$bak/tun.env"
   [ -f "$NETSH" ] && cp -a "$NETSH" "$bak/tsubasa-net.sh"
-  [ -f "$UNIT" ] && cp -a "$UNIT" "$bak/tsubasa-tun.service"
+  local unit; unit=$(unit_path)
+  [ -f "$unit" ] && cp -a "$unit" "$bak/unit"
   if apply_config; then
     rm -rf "$bak"; return 0
   fi
+  progress_clear
   warn "新配置没跑起来，正在还原旧配置..."
   [ -f "$bak/tun.env" ] && cp -a "$bak/tun.env" "$ENV_FILE"
   [ -f "$bak/tsubasa-net.sh" ] && cp -a "$bak/tsubasa-net.sh" "$NETSH"
-  [ -f "$bak/tsubasa-tun.service" ] && cp -a "$bak/tsubasa-tun.service" "$UNIT"
+  [ -f "$bak/unit" ] && cp -a "$bak/unit" "$unit"
   rm -rf "$bak"
   load_state
-  systemctl daemon-reload 2>/dev/null || true
-  systemctl restart "$SVC" 2>/dev/null || true
-  if wait_service; then warn "已还原旧配置，服务恢复运行"; else err "旧配置也没恢复，请看日志: journalctl -u $SVC"; fi
+  svc_action daemon-reload 2>/dev/null || true
+  svc_action restart 2>/dev/null || true
+  if wait_service; then warn "已还原旧配置，服务恢复运行"; else err "旧配置也没恢复，请看日志: $(log_hint)"; fi
   return 1
 }
 
@@ -396,13 +540,15 @@ install_shortcut() {
 # 核心也等菜单 [1] 创建节点时再下。装完自动打开菜单 ----
 bootstrap_install() {
   QUIET=1
+  progress "安装中: 检查系统 ..."
   as_root
-  command -v systemctl >/dev/null 2>&1 || die "没有 systemd（容器环境请用 docker 配方）"
-  [ -d "$ROOT_PREFIX/etc/apt" ] || [ -d /etc/apt ] || die "这个脚本只面向 Debian/Ubuntu"
+  require_init
   detect_arch >/dev/null || die "不支持的架构: $(uname -m)"
   ensure_deps || die "依赖安装失败"
+  progress "安装中: 安装 yb 快捷命令 ..."
   install_shortcut
   [ -x "$YB_BIN" ] || die "快捷命令 yb 安装失败"
+  progress_clear
   QUIET=0
   open_menu
 }
@@ -421,14 +567,23 @@ open_menu() {
 
 # ---- 安装（CLI 与菜单向导共用；CLI 覆盖值在调用前已塞进全局变量） ----
 ensure_deps() {
+  detect_init >/dev/null 2>&1 || true
   local need=()
   command -v curl >/dev/null 2>&1 || need+=(curl ca-certificates)
   command -v iptables >/dev/null 2>&1 || need+=(iptables)
   command -v ip >/dev/null 2>&1 || need+=(iproute2)
   command -v tar >/dev/null 2>&1 || need+=(tar)
+  # Alpine 上脚本自身靠 bash 跑（默认只有 ash），顺带保证 bash 在
+  if [ "$INIT" = "openrc" ] && ! command -v bash >/dev/null 2>&1; then need+=(bash); fi
   if [ "${#need[@]}" -gt 0 ]; then
-    say "== 安装依赖: ${need[*]}"
-    if [ "$QUIET" = "1" ]; then
+    progress "安装中: 安装依赖 ${need[*]} ..."
+    if [ "$INIT" = "openrc" ]; then
+      if [ "$QUIET" = "1" ]; then
+        apk add --no-cache -q "${need[@]}" >/dev/null 2>&1 || return 1
+      else
+        apk add --no-cache "${need[@]}" || return 1
+      fi
+    elif [ "$QUIET" = "1" ]; then
       apt-get update -qq >/dev/null 2>&1 || return 1
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need[@]}" >/dev/null 2>&1 || return 1
     else
@@ -440,12 +595,12 @@ ensure_deps() {
 }
 
 # do_install: 创建/重装节点。已装值作默认、显式给的覆盖；下官方最新核心后 apply。
-# 全程静默（QUIET），成功不打印任何信息，失败才 err 出声
+# 除一行动态进度外静默（QUIET），失败才 err 出声；成功后的分享链接由调用方打印
 do_install() {
   QUIET=1
+  progress "安装中: 检查系统 ..."
   as_root
-  command -v systemctl >/dev/null 2>&1 || die "没有 systemd（容器环境请用 docker 配方）"
-  [ -d "$ROOT_PREFIX/etc/apt" ] || [ -d /etc/apt ] || die "这个脚本只面向 Debian/Ubuntu"
+  require_init
   detect_arch >/dev/null || die "不支持的架构: $(uname -m)"
   ensure_deps || die "依赖安装失败"
 
@@ -465,19 +620,27 @@ do_install() {
   validate_state || die "参数校验没过，见上"
 
   local tag
+  progress "安装中: 查询官方最新版 ..."
   tag=$(latest_tag)
   [ -n "$tag" ] || die "查不到官方最新版（GitHub API 不通或被限流），稍后再试"
   download_core "$tag" || die "核心下载/校验失败，见上"
 
   apply_with_rollback || die "服务启动失败，见上日志"
   install_shortcut
+  progress_clear
   QUIET=0
 }
 
 do_status() {
   as_root
-  systemctl is-active "$SVC" 2>/dev/null || true
-  systemctl status "$SVC" --no-pager -n 5 2>/dev/null | head -n 12 || true
+  detect_init >/dev/null 2>&1 || true
+  if [ "$INIT" = "openrc" ]; then
+    svc_action status 2>/dev/null || true
+    show_logs_tail | tail -n 5
+  else
+    systemctl is-active "$SVC.service" 2>/dev/null || true
+    systemctl status "$SVC.service" --no-pager -n 5 2>/dev/null | head -n 12 || true
+  fi
   ip -4 addr show tsub0 2>/dev/null | head -n 3 || say "(没有 tsub0)"
   [ -f "$ENV_FILE" ] && print_link 4
   return 0
@@ -493,7 +656,8 @@ do_uninstall() { # $1=confirm 时先二次确认（菜单用）；CLI 直接卸�
     case "$ans" in y|Y|yes|YES) ;; *) say "已取消"; return 0 ;; esac
   fi
   load_state
-  systemctl disable --now "$SVC" 2>/dev/null || true
+  svc_action stop 2>/dev/null || true
+  svc_action disable 2>/dev/null || true
   if [ -n "$PORT" ] && [ -n "$WAN_IF" ] && [ -n "$HOP" ] && [ "$HOP" != "off" ]; then
     iptables -t nat -D PREROUTING -i "$WAN_IF" -p udp -m multiport \
       --dports "${HOP/-/:}" -j REDIRECT --to-ports "$PORT" 2>/dev/null || true
@@ -506,10 +670,10 @@ do_uninstall() { # $1=confirm 时先二次确认（菜单用）；CLI 直接卸�
       ufw delete allow "${HOP/-/:}/udp" >/dev/null 2>&1 || true
     fi
   fi
-  rm -f "$UNIT" "$NETSH" "$BIN" "$BIN.bak" "$YB_BIN"
+  rm -f "$(unit_path)" "$NETSH" "$BIN" "$BIN.bak" "$YB_BIN" "$LOG_FILE"
   rm -rf "$ENV_DIR"
-  systemctl daemon-reload 2>/dev/null || true
-  ok "== 已卸载 tsubasa-tun（含 ufw 放行与快捷命令 yb）"
+  svc_action daemon-reload 2>/dev/null || true
+  ok "== 已卸载 tsubasa-tun（含防火墙放行与快捷命令 yb）"
 }
 
 # ---- 更新核心 / 更新脚本 ----
@@ -534,7 +698,7 @@ do_update_core() {
     warn "新核心没跑起来，尝试回滚旧二进制..."
     if [ -f "$BIN.bak" ]; then
       cp -a "$BIN.bak" "$BIN"
-      systemctl restart "$SVC" 2>/dev/null || true
+      svc_action restart 2>/dev/null || true
       wait_service && warn "已回滚旧核心" || err "回滚后服务仍异常，请看日志"
     fi
     return 1
@@ -545,13 +709,14 @@ do_update_script() {
   as_root
   local tmp
   tmp=$(mktemp) || return 1
-  say "== 从 troublessh/yb-node-install 拉最新脚本"
+  progress "更新中: 下载最新脚本 ..."
   if ! curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp" "$SELF_RAW_URL"; then
     err "下载失败: $SELF_RAW_URL"; rm -f "$tmp"; return 1
   fi
   if ! head -n 1 "$tmp" | grep -q '^#!' || ! bash -n "$tmp" 2>/dev/null; then
     err "下下来的脚本语法不对，已中止（未替换）"; rm -f "$tmp"; return 1
   fi
+  progress_clear
   if [ -x "$YB_BIN" ] && cmp -s "$tmp" "$YB_BIN"; then
     say "脚本已经是最新版（$SCRIPT_VER）"; rm -f "$tmp"; return 0
   fi
@@ -571,7 +736,7 @@ printf '%s' "${n:-Linux}"
 
 svc_state() {
 if ! has_node; then printf '未创建'; return 0; fi
-if systemctl is-active --quiet "$SVC" 2>/dev/null; then printf '● 运行中'; else printf '○ 已停止'; fi
+if svc_is_active; then printf '● 运行中'; else printf '○ 已停止'; fi
 }
 
 # 状态头按移动端窄屏排：每项一行，不超宽
@@ -615,44 +780,30 @@ read -r ans || ans=""
 REPLY_VAL="${ans:-$cur}"
 }
 
+# 创建/重装节点：只问节点名（回车随机/保留原名），其余全默认
+# （随机高位端口/跳跃、quic 伪装、默认 SNI、随机密钥、默认网卡；
+#  重装时沿用现有配置）。创建后在菜单 [3] 改配置、[4] 开关自行调整。
+# 成功后直接打印分享链接方便复制
 menu_install_wizard() {
 load_state
-local had_name="$NAME"
-fill_defaults
+local nm=""
 if has_node; then
-say "重装节点，回车用括号里的值"
+say "重装节点（沿用现有配置）"
+printf '节点名 [%s]（回车保留）: ' "$NAME"
+read -r nm || nm=""
+[ -n "$nm" ] && NAME="$nm"
 else
-say "创建节点，回车用括号里的值"
-fi
-say "核心装官方最新版"
-if [ -n "$had_name" ]; then
-ask "节点名" "$NAME"; NAME="$REPLY_VAL"
-else
+say "创建节点（其余全默认，创建后可在 [3]/[4] 调整）"
 printf '节点名（回车随机生成）: '
-local nm; read -r nm || nm=""
+read -r nm || nm=""
 if [ -n "$nm" ]; then NAME="$nm"; else NAME=$(random_node_name); fi
 fi
-ask "UDP 监听端口" "$PORT"; PORT="$REPLY_VAL"
-ask "端口跳跃范围（off 关闭）" "$HOP"; HOP="$REPLY_VAL"
-ask "握手伪装 quic/obfs" "$LOOK"; LOOK="$REPLY_VAL"
-ask "伪装域名 SNI" "$SNI"; SNI="$REPLY_VAL"
-ask "WAN 网卡" "$WAN_IF"; WAN_IF="$REPLY_VAL"
-local pw_hint="回车保留现有密钥"
-[ -n "$(env_get TSUBASA_PASSWORD)" ] || pw_hint="回车随机生成"
-printf '连接密钥（%s）: ' "$pw_hint"
-local pw; read -r pw || pw=""
-[ -n "$pw" ] && PASSWORD="$pw"
-echo
-printf ' 节点: %s\n' "$NAME"
-printf ' UDP: %s\n' "$PORT"
-printf ' 跳跃: %s\n' "$HOP"
-printf ' 伪装: %s\n' "$LOOK"
-printf ' SNI: %s\n' "$SNI"
-printf ' 网卡: %s\n' "$WAN_IF"
-printf '确认创建 [Y/n]: '
-local ans; read -r ans || ans=""
-case "$ans" in n|N|no|NO) say "已取消"; return 0;; esac
+# 其余参数清空交给 do_install：新节点走默认，重装沿用 env 现有值
+PORT=""; HOP=""; SNI=""; LOOK=""; PASSWORD=""; WAN_IF=""
 do_install
+echo
+ok "节点已创建，分享链接:"
+print_link both
 }
 
 # 改一项配置：$1=说明，改完带回滚应用（不重下二进制）
@@ -757,17 +908,17 @@ menu_service() { # $1=restart|toggle|status|logs
 require_installed || return 0
 case "$1" in
 restart)
-systemctl restart "$SVC" && wait_service \
+svc_action restart && wait_service \
 && ok "== 服务已重启，tsub0 正常" || err "重启后服务异常，看 [8] 日志";;
 toggle)
-if systemctl is-active --quiet "$SVC" 2>/dev/null; then
-systemctl stop "$SVC" && ok "== 服务已停止"
+if svc_is_active; then
+svc_action stop && ok "== 服务已停止"
 else
-systemctl start "$SVC" && wait_service \
+svc_action start && wait_service \
 && ok "== 服务已启动" || err "启动后服务异常，看 [8] 日志"
 fi;;
 status) do_status;;
-logs) say "实时日志（Ctrl+C 退出）:"; journalctl -u "$SVC" -f --no-pager || true;;
+logs) say "实时日志（Ctrl+C 退出）:"; show_logs_follow;;
 esac
 }
 
@@ -822,7 +973,7 @@ done
 
 # ---- 入口 ----
 usage() {
-  sed -n '2,24p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
+  sed -n '2,29p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
 }
 
 main() {
