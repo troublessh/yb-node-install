@@ -30,7 +30,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.3.6"
+SCRIPT_VER="2.4.0"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -58,9 +58,13 @@ FEC="on"; STREAMS="on"; MULTI="on"; CORE_VER=""
 ACTION=""
 
 # ---- 输出小工具 ----
-if [ -t 1 ]; then
+# 青绿色主题（参考 singbox-lite）；非终端或 NO_COLOR 时自动关颜色，
+# 不污染日志/管道输出，分享链接行本身永不带颜色码
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_TEAL=$'\033[36m'; C_TEAL_B=$'\033[1;36m'
   C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'; C_DIM=$'\033[2m'; C_RST=$'\033[0m'
 else
+  C_TEAL=""; C_TEAL_B=""
   C_OK=""; C_WARN=""; C_ERR=""; C_DIM=""; C_RST=""
 fi
 # QUIET=1 时 say/ok/warn 全部静默（安装过程不刷屏），只有 err 还出声
@@ -85,6 +89,11 @@ ok()   { [ "$QUIET" = "1" ] || printf '%s%s%s\n' "$C_OK" "$*" "$C_RST"; }
 warn() { [ "$QUIET" = "1" ] || printf '%s%s%s\n' "$C_WARN" "$*" "$C_RST"; }
 err()  { progress_clear; printf '%s%s%s\n' "$C_ERR" "$*" "$C_RST" >&2; }
 die()  { err "错误: $*"; exit 1; }
+# 菜单排版小工具：分组标题青绿加粗、编号青绿、危险项红色
+group() { printf '%s【%s】%s\n' "$C_TEAL_B" "$1" "$C_RST"; }
+item()  { printf ' %s[%s]%s %s\n' "$C_TEAL" "$1" "$C_RST" "$2"; }
+item_red() { printf ' %s[%s] %s%s\n' "$C_ERR" "$1" "$2" "$C_RST"; }
+sep_line() { printf '%s ────────────────────%s\n' "$C_DIM" "$C_RST"; }
 
 as_root() {
   [ -n "$ROOT_PREFIX" ] && return 0
@@ -311,11 +320,32 @@ detect_sni() {
 }
 
 public_ip() { # $1 = 4|6
-  local ip=""
-  ip=$(curl -"$1" -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)
-  if [ -z "$ip" ] && [ "$1" = "4" ]; then
-    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
+  local ip="" url
+  # 注意: api.ipify.org 只有 A 记录，curl -6 打它必失败（旧版探不到公网 v6 的根因）；
+  # v6 必须用 api6.ipify.org 等双栈/v6 接口。逐个试，拿到合法地址才算数
+  if [ "$1" = "6" ]; then
+    for url in https://api6.ipify.org https://ipv6.icanhazip.com https://ifconfig.co/ip; do
+      ip=$(curl -6 -fsS --max-time 5 "$url" 2>/dev/null | tr -d ' \r\n' || true)
+      case "$ip" in *:*:*) printf '%s' "$ip"; return 0 ;; esac
+      ip=""
+    done
+    # 接口全挂时兜底读本机网卡 global v6（排除 ULA fd09::/链路本地，优先 WAN 网卡）
+    ip=$(ip -6 addr show scope global 2>/dev/null | awk -v wan="$WAN_IF" '
+      /^[0-9]+:/ { dev=$2; sub(/:$/, "", dev) }
+      /inet6 / { a=$2; sub(/\/.*/, "", a)
+        if (a ~ /^(fe80|fd09|fc|fd)/) next
+        if (dev == wan) { print a; found = 1; exit }
+        if (first == "") first = a }
+      END { if (!found && first != "") print first }' || true)
+    printf '%s' "$ip"
+    return 0
   fi
+  for url in https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.co/ip; do
+    ip=$(curl -4 -fsS --max-time 5 "$url" 2>/dev/null | tr -d ' \r\n' || true)
+    case "$ip" in *.*.*.*) printf '%s' "$ip"; return 0 ;; esac
+    ip=""
+  done
+  ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
   printf '%s' "$ip"
 }
 
@@ -711,12 +741,12 @@ svc_uptime() {
 do_status() {
   as_root
   if ! has_node; then
-    say "节点: 未创建（选 [1] 创建节点）"
+    printf ' 节点: %s●%s 未创建（选 [1] 创建节点）\n' "$C_ERR" "$C_RST"
     return 0
   fi
   load_state; fill_defaults
   local state up addr listen=""
-  if svc_is_active; then state="● 运行中"; else state="○ 已停止"; fi
+  if svc_is_active; then state="${C_OK}●${C_RST} 运行中"; else state="${C_ERR}○${C_RST} 已停止"; fi
   up=$(svc_uptime)
   addr=$(ip -4 addr show tsub0 2>/dev/null | awk '/inet /{print $2; exit}')
   local addr6
@@ -836,24 +866,32 @@ printf '%s' "${n:-Linux}"
 }
 
 svc_state() {
-if ! has_node; then printf '未创建'; return 0; fi
-if svc_is_active; then printf '● 运行中'; else printf '○ 已停止'; fi
+if ! has_node; then printf '%s●%s 未创建' "$C_ERR" "$C_RST"; return 0; fi
+if svc_is_active; then printf '%s●%s 运行中' "$C_OK" "$C_RST"; else printf '%s○%s 已停止' "$C_ERR" "$C_RST"; fi
 }
 
 # 状态头按移动端窄屏排：每项一行，只到服务状态为止；
 # 节点/端口/跳跃/伪装/SNI/开关等详情在菜单 [9] 查看当前配置里完整显示
 menu_header() {
 load_state
-clear 2>/dev/null || true
-say "╔══════════════════════════╗"
-say "║ Yamabiko 节点管理 yb ║"
-say "╚══════════════════════════╝"
+[ -t 1 ] && clear 2>/dev/null || true
+printf '%s' "$C_TEAL_B"
+cat <<'LOGO'
+ __   __ ____
+ \ \ / /| __ )
+  \ V / |  _ \
+   | |  | |_) |
+   |_|  |____/  yamabiko
+LOGO
+printf '%s' "$C_RST"
+printf '%s╔══════════════════════════════╗%s\n' "$C_TEAL" "$C_RST"
+printf '%s║%s yamabiko 节点管理脚本 v%s %s║%s\n' "$C_TEAL" "$C_RST" "$SCRIPT_VER" "$C_TEAL" "$C_RST"
+printf '%s╚══════════════════════════════╝%s\n' "$C_TEAL" "$C_RST"
 printf ' 系统: %s\n' "$(os_name)"
 printf ' 脚本: %s\n' "$SCRIPT_VER"
 printf ' 核心: %s\n' "${CORE_VER:-未安装}"
 printf ' 服务: %s\n' "$(svc_state)"
 if ! has_node; then
-say " 节点: 未创建"
 say " 选 [1] 创建节点"
 fi
 echo
@@ -914,15 +952,16 @@ menu_modify() {
 require_installed || return 0
 while true; do
 menu_header
+group "修改节点配置"
 say "改完自动重启验证，失败自动还原"
-say " [1] 节点名"
-say " [2] UDP 端口"
-say " [3] 端口跳跃"
-say " [4] 伪装 quic/obfs"
-say " [5] 重置密钥"
-say " [6] WAN 网卡"
-say " ────────────────────"
-say " [0] 返回上一级"
+item 1 "节点名"
+item 2 "UDP 端口"
+item 3 "端口跳跃"
+item 4 "伪装 quic/obfs"
+item 5 "重置密钥"
+item 6 "WAN 网卡"
+sep_line
+item 0 "返回上一级"
 printf '请选择: '
 local c; read -r c || return 0
 load_state; fill_defaults
@@ -949,11 +988,12 @@ menu_toggles() {
 require_installed || return 0
 while true; do
 menu_header
-printf ' [1] FEC 前向纠错 当前: %s\n' "$FEC"
-printf ' [2] streams 流式 当前: %s\n' "$STREAMS"
-printf ' [3] multi 多客户端 当前: %s\n' "$MULTI"
-say " ────────────────────"
-say " [0] 返回上一级"
+group "功能开关"
+printf ' %s[1]%s FEC 前向纠错 当前: %s\n' "$C_TEAL" "$C_RST" "$FEC"
+printf ' %s[2]%s streams 流式 当前: %s\n' "$C_TEAL" "$C_RST" "$STREAMS"
+printf ' %s[3]%s multi 多客户端 当前: %s\n' "$C_TEAL" "$C_RST" "$MULTI"
+sep_line
+item 0 "返回上一级"
 printf '请选择（切换开/关）: '
 local c; read -r c || return 0
 load_state; fill_defaults
@@ -1025,27 +1065,27 @@ as_root
 install_shortcut
 while true; do
 menu_header
-say "【节点管理】"
-say " [1] 创建 / 重装节点"
-say " [2] 查看分享链接"
-say " [3] 修改节点配置"
-say " [4] 功能开关"
+group "节点管理"
+item 1 "创建 / 重装节点"
+item 2 "查看分享链接"
+item 3 "修改节点配置"
+item 4 "功能开关"
 echo
-say "【服务控制】"
-say " [5] 重启服务"
-say " [6] 停止 / 启动服务"
-say " [7] 查看运行状态"
-say " [8] 查看实时日志"
+group "服务控制"
+item 5 "重启服务"
+item 6 "停止 / 启动服务"
+item 7 "查看运行状态"
+item 8 "查看实时日志"
 echo
-say "【配置与更新】"
-say " [9] 查看当前配置"
-say " [10] 更新核心（官方最新版）"
-say " [11] 更新脚本"
+group "配置与更新"
+item 9 "查看当前配置"
+item 10 "更新核心（官方最新版）"
+item 11 "更新脚本"
 echo
-say "【核心管理】"
-say " [12] 卸载节点"
-say " ────────────────────"
-say " [0] 退出"
+group "核心管理"
+item_red 12 "卸载节点"
+sep_line
+item 0 "退出"
 printf '请选择: '
 local c
 if ! read -r c; then echo; return 0; fi
