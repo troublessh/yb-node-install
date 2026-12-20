@@ -2,14 +2,17 @@
 # yamabiko-node-install.sh — tsubasa (Yamabiko) 节点一键安装 + 菜单管理
 #
 # 用法:
-#   bash yamabiko-node-install.sh              # 终端里无参数 -> 管理菜单（装好后敲 yb）
-#   bash yamabiko-node-install.sh [选项]        # 带参数 -> 一键安装（与原版行为一致）
+#   curl -fsSL <本脚本 raw 地址> | sudo bash   # 只装脚本 + yb 快捷命令，装完自动进菜单，
+#                                              # 在菜单 [1] 手动创建节点（不自动建节点）
+#   sudo yb                                    # 管理菜单（移动端单列排版）
+#   bash yamabiko-node-install.sh [选项]        # 带参数 -> 一键创建节点（兼容旧用法）
 #   bash yamabiko-node-install.sh --status | --link | --uninstall
 #
 # 选项:
-#   --name NAME       节点名（分享链接 # 后面），默认沿用已装的或 hostname
-#   --port N          UDP 监听端口，默认 15300
-#   --hop A-B         端口跳跃范围，默认 15000-15999；--hop off 关闭
+#   --name NAME       节点名（分享链接 # 后面），默认沿用已装的或 hostname；
+#                     菜单向导里可自定义或回车随机生成
+#   --port N          UDP 监听端口，默认随机高位端口（40000-59999）
+#   --hop A-B         端口跳跃范围，默认与端口同千位段的高位范围；--hop off 关闭
 #   --sni NAME        握手伪装域名（look quic 的 look-site），默认 www.cloudflare.com
 #   --look quic|obfs  握手伪装，默认 quic；obfs（旧值 off 同义）走 -obfs
 #   --password PW     连接密钥，默认随机（重跑保留原有密钥）
@@ -21,7 +24,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.0.0"
+SCRIPT_VER="2.1.0"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -47,9 +50,11 @@ if [ -t 1 ]; then
 else
   C_OK=""; C_WARN=""; C_ERR=""; C_DIM=""; C_RST=""
 fi
-say()  { printf '%s\n' "$*"; }
-ok()   { printf '%s%s%s\n' "$C_OK" "$*" "$C_RST"; }
-warn() { printf '%s%s%s\n' "$C_WARN" "$*" "$C_RST"; }
+# QUIET=1 时 say/ok/warn 全部静默（安装过程不刷屏），只有 err 还出声
+QUIET=0
+say()  { [ "$QUIET" = "1" ] || printf '%s\n' "$*"; }
+ok()   { [ "$QUIET" = "1" ] || printf '%s%s%s\n' "$C_OK" "$*" "$C_RST"; }
+warn() { [ "$QUIET" = "1" ] || printf '%s%s%s\n' "$C_WARN" "$*" "$C_RST"; }
 err()  { printf '%s%s%s\n' "$C_ERR" "$*" "$C_RST" >&2; }
 die()  { err "错误: $*"; exit 1; }
 
@@ -86,11 +91,24 @@ load_state() {
 }
 
 is_installed() { [ -f "$ENV_FILE" ] && [ -x "$BIN" ]; }
+has_node() { [ -f "$ENV_FILE" ]; }
+
+random_node_name() { # 如 yb-3f9a1c
+  printf 'yb-%s' "$(od -An -tx1 -N3 /dev/urandom | tr -d ' \n')"
+}
 
 fill_defaults() {
   [ -n "$NAME" ] || NAME=$(hostname -s 2>/dev/null || hostname)
-  [ -n "$PORT" ] || PORT=15300
-  [ -n "$HOP" ] || HOP="15000-15999"
+  # 新节点默认随机高位端口（40000-59999），跳跃范围取同千位段；
+  # 已装节点 env 里有旧值，不会被这里覆盖
+  if [ -z "$PORT" ] && [ -z "$HOP" ]; then
+    local n
+    n=$(od -An -tu2 -N2 /dev/urandom | tr -d ' \n')
+    PORT=$((40000 + n % 20000))
+    HOP="$((PORT / 1000 * 1000))-$((PORT / 1000 * 1000 + 999))"
+  fi
+  [ -n "$PORT" ] || PORT=45300
+  [ -n "$HOP" ] || HOP="45000-45999"
   [ -n "$SNI" ] || SNI="www.cloudflare.com"
   [ -n "$LOOK" ] || LOOK="quic"
   if [ -z "$WAN_IF" ]; then
@@ -124,7 +142,7 @@ valid_password() { # 进 tsubasa:// 链接，不许空白和 URL 分隔符
 validate_state() {
   valid_name "$NAME"       || { err "节点名不对（不能为空、不能有空白或 #）: $NAME"; return 1; }
   valid_port "$PORT"       || { err "端口不对（1-65535）: $PORT"; return 1; }
-  valid_hop "$HOP"         || { err "端口跳跃格式应为 15000-15999 或 off: $HOP"; return 1; }
+  valid_hop "$HOP"         || { err "端口跳跃格式应为 45000-45999 或 off: $HOP"; return 1; }
   valid_sni "$SNI"         || { err "SNI 域名不对: $SNI"; return 1; }
   case "$LOOK" in quic|obfs) ;; *) err "伪装只能是 quic 或 obfs: $LOOK"; return 1 ;; esac
   valid_password "$PASSWORD" || { err "密钥不能为空、不能有空白或 @/?#"; return 1; }
@@ -152,7 +170,7 @@ make_link() { # $1 = IP（v6 自动加方括号）
 
 print_link() { # $1 = 4|6|both，默认 4
   load_state; fill_defaults
-  [ -n "$(env_get TSUBASA_PASSWORD)" ] || die "没有 $ENV_FILE，先跑安装"
+  [ -n "$(env_get TSUBASA_PASSWORD)" ] || die "还没有节点，先敲 yb 在菜单 [1] 创建"
   local fam="${1:-4}" ip
   if [ "$fam" = "4" ] || [ "$fam" = "both" ]; then
     ip=$(public_ip 4); [ -n "$ip" ] || ip="<公网IPv4>"
@@ -374,6 +392,33 @@ install_shortcut() {
   return 0
 }
 
+# ---- 一键安装（curl | bash 无参数）：只装脚本 + yb 快捷命令，不自动创建节点，
+# 核心也等菜单 [1] 创建节点时再下。装完自动打开菜单 ----
+bootstrap_install() {
+  QUIET=1
+  as_root
+  command -v systemctl >/dev/null 2>&1 || die "没有 systemd（容器环境请用 docker 配方）"
+  [ -d "$ROOT_PREFIX/etc/apt" ] || [ -d /etc/apt ] || die "这个脚本只面向 Debian/Ubuntu"
+  detect_arch >/dev/null || die "不支持的架构: $(uname -m)"
+  ensure_deps || die "依赖安装失败"
+  install_shortcut
+  [ -x "$YB_BIN" ] || die "快捷命令 yb 安装失败"
+  QUIET=0
+  open_menu
+}
+
+# 打开菜单：终端里直接进；curl | bash 时 stdin 是管道，改从 /dev/tty 读键盘输入。
+# 没有可用 tty（纯自动化环境）时只留一行提示，不挂住
+open_menu() {
+  if [ -t 0 ] && [ -t 1 ]; then
+    main_menu
+  elif (exec 3<>/dev/tty) 2>/dev/null; then
+    main_menu </dev/tty >/dev/tty 2>/dev/tty
+  else
+    say "已安装，敲 yb 进菜单管理节点"
+  fi
+}
+
 # ---- 安装（CLI 与菜单向导共用；CLI 覆盖值在调用前已塞进全局变量） ----
 ensure_deps() {
   local need=()
@@ -383,14 +428,21 @@ ensure_deps() {
   command -v tar >/dev/null 2>&1 || need+=(tar)
   if [ "${#need[@]}" -gt 0 ]; then
     say "== 安装依赖: ${need[*]}"
-    apt-get update -qq || return 1
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need[@]}" || return 1
+    if [ "$QUIET" = "1" ]; then
+      apt-get update -qq >/dev/null 2>&1 || return 1
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need[@]}" >/dev/null 2>&1 || return 1
+    else
+      apt-get update -qq || return 1
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need[@]}" || return 1
+    fi
   fi
   return 0
 }
 
-# do_install: $1=cli|wizard。已装值作默认、显式给的覆盖；下官方最新核心后 apply
+# do_install: 创建/重装节点。已装值作默认、显式给的覆盖；下官方最新核心后 apply。
+# 全程静默（QUIET），成功不打印任何信息，失败才 err 出声
 do_install() {
+  QUIET=1
   as_root
   command -v systemctl >/dev/null 2>&1 || die "没有 systemd（容器环境请用 docker 配方）"
   [ -d "$ROOT_PREFIX/etc/apt" ] || [ -d /etc/apt ] || die "这个脚本只面向 Debian/Ubuntu"
@@ -419,11 +471,7 @@ do_install() {
 
   apply_with_rollback || die "服务启动失败，见上日志"
   install_shortcut
-  echo
-  ok "== 部署完成: $SVC active, 核心 $CORE_VER, UDP :$PORT, 伪装 $LOOK, 跳跃 $HOP, 网卡 $WAN_IF"
-  say "== 分享链接:"
-  print_link both
-  say "== 以后敲 yb 进管理菜单"
+  QUIET=0
 }
 
 do_status() {
@@ -467,7 +515,7 @@ do_uninstall() { # $1=confirm 时先二次确认（菜单用）；CLI 直接卸�
 # ---- 更新核心 / 更新脚本 ----
 do_update_core() {
   as_root
-  is_installed || { warn "还没安装，先选 [1] 安装节点"; return 1; }
+  is_installed || { warn "还没创建节点，先选 [1] 创建节点"; return 1; }
   load_state
   local tag
   tag=$(latest_tag)
@@ -522,29 +570,40 @@ printf '%s' "${n:-Linux}"
 }
 
 svc_state() {
-if ! is_installed; then printf '未安装'; return 0; fi
+if ! has_node; then printf '未创建'; return 0; fi
 if systemctl is-active --quiet "$SVC" 2>/dev/null; then printf '● 运行中'; else printf '○ 已停止'; fi
 }
 
+# 状态头按移动端窄屏排：每项一行，不超宽
 menu_header() {
 load_state
 clear 2>/dev/null || true
-say "╔═══════════════════════════════════════════╗"
-say "║ Yamabiko (tsubasa) 节点管理 yb ║"
-say "╚═══════════════════════════════════════════╝"
-printf ' 系统: %s | 脚本: %s | 核心: %s | 服务: %s\n' \
-"$(os_name)" "$SCRIPT_VER" "${CORE_VER:-未安装}" "$(svc_state)"
-if is_installed; then
-printf ' 节点: %s | UDP:%s | 跳跃 %s | 伪装 %s (%s)\n' \
-"${NAME:-?}" "${PORT:-?}" "${HOP:-off}" "${LOOK:-?}" "${SNI:-?}"
-printf ' 开关: FEC %s | streams %s | multi %s\n' "$FEC" "$STREAMS" "$MULTI"
+say "╔══════════════════════════╗"
+say "║ Yamabiko 节点管理 yb ║"
+say "╚══════════════════════════╝"
+printf ' 系统: %s\n' "$(os_name)"
+printf ' 脚本: %s\n' "$SCRIPT_VER"
+printf ' 核心: %s\n' "${CORE_VER:-未安装}"
+printf ' 服务: %s\n' "$(svc_state)"
+if has_node; then
+printf ' 节点: %s\n' "${NAME:-?}"
+printf ' UDP: %s\n' "${PORT:-?}"
+printf ' 跳跃: %s\n' "${HOP:-off}"
+printf ' 伪装: %s\n' "${LOOK:-?}"
+printf ' SNI: %s\n' "${SNI:-?}"
+printf ' FEC: %s\n' "$FEC"
+printf ' streams: %s\n' "$STREAMS"
+printf ' multi: %s\n' "$MULTI"
+else
+say " 节点: 未创建"
+say " 选 [1] 创建节点"
 fi
 echo
 }
 
 require_installed() {
 is_installed && return 0
-warn "还没安装节点，先选 [1] 安装 / 重装节点"
+warn "还没创建节点，先选 [1] 创建节点"
 return 1
 }
 
@@ -557,9 +616,22 @@ REPLY_VAL="${ans:-$cur}"
 }
 
 menu_install_wizard() {
-load_state; fill_defaults
-say "回车用括号里的值；核心始终装官方最新版"
+load_state
+local had_name="$NAME"
+fill_defaults
+if has_node; then
+say "重装节点，回车用括号里的值"
+else
+say "创建节点，回车用括号里的值"
+fi
+say "核心装官方最新版"
+if [ -n "$had_name" ]; then
 ask "节点名" "$NAME"; NAME="$REPLY_VAL"
+else
+printf '节点名（回车随机生成）: '
+local nm; read -r nm || nm=""
+if [ -n "$nm" ]; then NAME="$nm"; else NAME=$(random_node_name); fi
+fi
 ask "UDP 监听端口" "$PORT"; PORT="$REPLY_VAL"
 ask "端口跳跃范围（off 关闭）" "$HOP"; HOP="$REPLY_VAL"
 ask "握手伪装 quic/obfs" "$LOOK"; LOOK="$REPLY_VAL"
@@ -571,8 +643,13 @@ printf '连接密钥（%s）: ' "$pw_hint"
 local pw; read -r pw || pw=""
 [ -n "$pw" ] && PASSWORD="$pw"
 echo
-say "节点 $NAME | UDP:$PORT | 跳跃 $HOP | 伪装 $LOOK ($SNI) | 网卡 $WAN_IF"
-printf '确认安装 [Y/n]: '
+printf ' 节点: %s\n' "$NAME"
+printf ' UDP: %s\n' "$PORT"
+printf ' 跳跃: %s\n' "$HOP"
+printf ' 伪装: %s\n' "$LOOK"
+printf ' SNI: %s\n' "$SNI"
+printf ' 网卡: %s\n' "$WAN_IF"
+printf '确认创建 [Y/n]: '
 local ans; read -r ans || ans=""
 case "$ans" in n|N|no|NO) say "已取消"; return 0;; esac
 do_install
@@ -592,11 +669,14 @@ require_installed || return 0
 while true; do
 menu_header
 say "改完自动重启验证，失败自动还原"
-say " [1] 节点名 [2] UDP 端口"
-say " [3] 端口跳跃 [4] 伪装域名 SNI"
-say " [5] 伪装 quic/obfs [6] 重置密钥"
+say " [1] 节点名"
+say " [2] UDP 端口"
+say " [3] 端口跳跃"
+say " [4] 伪装域名 SNI"
+say " [5] 伪装 quic/obfs"
+say " [6] 重置密钥"
 say " [7] WAN 网卡"
-say " ─────────────────────────────────"
+say " ────────────────────"
 say " [0] 返回上一级"
 printf '请选择: '
 local c; read -r c || return 0
@@ -625,11 +705,12 @@ menu_toggles() {
 require_installed || return 0
 while true; do
 menu_header
-say "gateway 是节点模式核心，不提供开关"
+say "gateway 是节点模式核心"
+say "不提供开关"
 printf ' [1] FEC 前向纠错 当前: %s\n' "$FEC"
 printf ' [2] streams 流式 当前: %s\n' "$STREAMS"
 printf ' [3] multi 多路径 当前: %s\n' "$MULTI"
-say " ─────────────────────────────────"
+say " ────────────────────"
 say " [0] 返回上一级"
 printf '请选择（切换开/关）: '
 local c; read -r c || return 0
@@ -649,12 +730,21 @@ menu_show_config() {
 require_installed || return 0
 load_state; fill_defaults
 say "$ENV_FILE"
-printf ' 节点名: %s\n UDP 端口: %s\n 端口跳跃: %s\n 伪装: %s (%s)\n' \
-"$NAME" "$PORT" "$HOP" "$LOOK" "$SNI"
-printf ' WAN 网卡: %s\n FEC: %s | streams: %s | multi: %s\n 核心版本: %s\n' \
-"$WAN_IF" "$FEC" "$STREAMS" "$MULTI" "${CORE_VER:-未知}"
+printf ' 节点名: %s\n' "$NAME"
+printf ' UDP 端口: %s\n' "$PORT"
+printf ' 端口跳跃: %s\n' "$HOP"
+printf ' 伪装: %s\n' "$LOOK"
+printf ' SNI: %s\n' "$SNI"
+printf ' WAN 网卡: %s\n' "$WAN_IF"
+printf ' FEC: %s\n' "$FEC"
+printf ' streams: %s\n' "$STREAMS"
+printf ' multi: %s\n' "$MULTI"
+printf ' 核心版本: %s\n' "${CORE_VER:-未知}"
 local masked="${PASSWORD:0:4}****"
-printf ' 密钥: %s（明文看 [2] 分享链接）\n 启动参数: %s\n' "$masked" "$(build_flags)"
+printf ' 密钥: %s\n' "$masked"
+say " （明文看 [2] 分享链接）"
+say " 启动参数:"
+printf ' %s\n' "$(build_flags)"
 }
 
 menu_link() {
@@ -686,18 +776,26 @@ as_root
 install_shortcut
 while true; do
 menu_header
-say ""
-say " [1] 安装 / 重装节点 [2] 查看分享链接"
-say " [3] 修改节点配置 [4] 功能开关"
-say ""
-say " [5] 重启服务 [6] 停止 / 启动服务"
-say " [7] 查看运行状态 [8] 查看实时日志"
-say ""
-say " [9] 查看当前配置 [10] 更新核心（官方最新版）"
+say "【节点管理】"
+say " [1] 创建 / 重装节点"
+say " [2] 查看分享链接"
+say " [3] 修改节点配置"
+say " [4] 功能开关"
+echo
+say "【服务控制】"
+say " [5] 重启服务"
+say " [6] 停止 / 启动服务"
+say " [7] 查看运行状态"
+say " [8] 查看实时日志"
+echo
+say "【配置与更新】"
+say " [9] 查看当前配置"
+say " [10] 更新核心（官方最新版）"
 say " [11] 更新脚本"
-say ""
+echo
+say "【核心管理】"
 say " [12] 卸载节点"
-say " ─────────────────────────────────"
+say " ────────────────────"
 say " [0] 退出"
 printf '请选择: '
 local c
@@ -724,15 +822,17 @@ done
 
 # ---- 入口 ----
 usage() {
-  sed -n '2,22p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
+  sed -n '2,24p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
 }
 
 main() {
   if [ $# -eq 0 ]; then
-    if [ -t 0 ] && [ -t 1 ]; then
-      main_menu
+    if [ "${YB_FORCE_MENU:-}" = "1" ]; then
+      main_menu            # 仅供本地干跑测试
+    elif [ -t 0 ] && [ -t 1 ]; then
+      main_menu            # 终端无参数（敲 yb）：直接进菜单
     else
-      do_install   # curl | bash 无参数：保持一键安装
+      bootstrap_install    # curl | bash 无参数：装脚本 + yb，装完自动进菜单
     fi
     return 0
   fi
@@ -754,7 +854,7 @@ main() {
     esac
   done
   case "$ACTION" in
-    install) do_install ;;
+    install) do_install; open_menu ;;
     status) do_status ;;
     link) as_root; print_link both ;;
     uninstall) do_uninstall ;;
