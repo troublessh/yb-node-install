@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/troublessh/yb-node-install/main/yam
 
 | 分组 | 功能 |
 | --- | --- |
-| 节点管理 | [1] 创建 / 重装节点（只问节点名、回车随机，其余全默认，成功打印分享链接） · [2] 查看分享链接（列表模式：节点名 + UDP 端口一行，IPv4 / IPv6 链接各一行） · [3] 修改节点配置（节点名 / 端口 / 跳跃含关闭 / 伪装 quic↔obfs / 重置密钥 / WAN 网卡；SNI 按出口地自动选定，不提供手动配置） · [4] 功能开关（FEC / streams / multi 多客户端） |
+| 节点管理 | [1] 创建 / 重装节点（只问节点名、回车随机，其余全默认，成功打印分享链接） · [2] 查看分享链接（列表模式：节点名 + UDP 端口一行，IPv4 / IPv6 链接各一行，v6 链接节点名带 `-V6` 后缀区分） · [3] 修改节点配置（节点名 / 端口 / 跳跃含关闭 / 伪装 quic↔obfs / 重置密钥 / WAN 网卡；SNI 按出口地自动选定，不提供手动配置） · [4] 功能开关（FEC / streams / multi 多客户端） |
 | 服务控制 | [5] 重启 · [6] 停止 / 启动 · [7] 运行状态概览（状态 / 时长 / 监听 / tsub0 / 最近日志） · [8] 实时日志（Ctrl+C 返回菜单） |
 | 配置与更新 | [9] 查看当前配置（密钥打码） · [10] 更新核心（查官方最新版，sha256 校验，失败回滚） · [11] 更新脚本（成功后自动退出，重新敲 `yb` 进新版） |
 | 核心管理 | [12] 卸载节点（二次确认，连 ufw 放行和快捷命令一起清） |
@@ -64,7 +64,7 @@ SNI 自动探测：创建新节点时查公网出口国家（ipapi.co，失败�
 
 ## IPv6
 
-服务端 TUN 用双地址 `10.9.0.1/24,fd09::1/64`，启用内层 IPv6 路由（官方核心 300.04 起支持，本脚本装的始终是官方最新版）：`-gateway` 对 v6 网段自己做转发 + masquerade（ip6tables/nft），脚本不额外下 v6 规则；端口跳跃 REDIRECT 只管 IPv4，v6 入站直达监听端口。分享链接不带 IPv6 路由配置，yamabiko 客户端要手动加：
+服务端 TUN 用双地址 `10.9.0.1/24,fd09::1/64`，启用内层 IPv6 路由（官方核心 300.04 起支持，本脚本装的始终是官方最新版）：`-gateway` 对 v6 网段自己做转发 + masquerade（ip6tables/nft）；端口跳跃 REDIRECT 由脚本 v4/v6 对称下（iptables + ip6tables，规则写入后回读校验）——客户端带 hop 连 v6 跳跃端口也要转发到监听端口，缺这条 v6 会回 ICMPv6 port unreachable。ip6tables 不可用时只警告不阻塞，v4 节点照常能用、v6 直连监听端口不受影响，只是 v6 跳跃不可用。分享链接不带 IPv6 路由配置，yamabiko 客户端要手动加：
 
 ```toml
 route.ipv6 = "tunnel"
@@ -77,15 +77,15 @@ tun-addr = "10.9.0.2/24,fd09::2/64"
 
 - 查官方最新 Release，下载 `tsubasa-<版本>-linux-<架构>.tar.gz`，用官方 `SHA256SUMS-<版本>` 校验，取出 `tsubasa-tun` 装到 `/usr/local/bin/tsubasa-tun`（旧版备份为 `.bak`）
 - 写 `/etc/tsubasa/tun.env`（600）：密钥 + 启动 flags + 端口 / 跳跃 / SNI / 伪装 / 网卡 / 节点名 / 开关 / 核心版本，作为唯一状态源
-- 安装服务单元（systemd：`tsubasa-tun.service`；Alpine/OpenRC：`/etc/init.d/tsubasa-tun`，supervise-daemon 守护、日志落 `/var/log/tsubasa-tun.log`、开机自启）与 `/usr/local/bin/tsubasa-net.sh`（iptables 端口跳跃 REDIRECT + tsub0 FORWARD 放行，规则写入后回读校验，缺 xt_REDIRECT 等模块会明确报错而不是静默失败）
-- 启动并等 `tsub0` 起来；菜单创建成功后直接打印分享链接列表，也可在菜单 [2] 查看（列表模式：第一行节点名 + UDP 端口，IPv4 / IPv6 链接各一行）
+- 安装服务单元（systemd：`tsubasa-tun.service`；Alpine/OpenRC：`/etc/init.d/tsubasa-tun`，supervise-daemon 守护、日志落 `/var/log/tsubasa-tun.log`、开机自启）与 `/usr/local/bin/tsubasa-net.sh`（iptables/ip6tables 端口跳跃 REDIRECT 双栈对称 + tsub0 FORWARD 放行，规则写入后回读校验，缺 xt_REDIRECT 等模块会明确报错而不是静默失败；v6 规则写不进去只警告不阻塞 v4）
+- 启动并等 `tsub0` 起来；菜单创建成功后直接打印分享链接列表，也可在菜单 [2] 查看（列表模式：第一行节点名 + UDP 端口，IPv4 / IPv6 链接各一行，v6 链接节点名带 `-V6` 后缀）
 - ufw 已启用时自动放行端口（Alpine 无 ufw，自动跳过）；卸载时同步删除放行规则、服务单元、日志和快捷命令
 - 把脚本自身装为快捷命令 `/usr/local/bin/yb`
 
 ## 要求
 
 - Debian / Ubuntu + systemd，或 Alpine + OpenRC，root 运行
-- 内核支持 TUN（`/dev/net/tun`）和 iptables / ip6tables（端口跳跃需要 xt_REDIRECT / multiport 模块；内层 v6 masquerade 由核心用 ip6tables 下规则）
+- 内核支持 TUN（`/dev/net/tun`）和 iptables / ip6tables（v4/v6 端口跳跃都需要 xt_REDIRECT / multiport 模块，v6 缺模块只警告、v4 不受影响；内层 v6 masquerade 由核心用 ip6tables 下规则）
 - 容器环境请用 docker 方案，不用本脚本（脚本会检测 init，既不是 systemd 也不是真正在跑的 OpenRC 就报错退出）
 
 ## 卸载

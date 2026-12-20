@@ -30,7 +30,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.4.0"
+SCRIPT_VER="2.4.2"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -47,7 +47,8 @@ YB_BIN="$ROOT_PREFIX/usr/local/bin/yb"
 SVC="tsubasa-tun"
 INIT=""  # systemd | openrc，detect_init 填充
 # TUN 双地址（v4+v6）：官方核心 300.04 起支持内层 IPv6 路由，-gateway 对 v6
-# 网段自己做转发+masquerade（ip6tables/nft），脚本不额外下 v6 规则。
+# 网段自己做转发+masquerade（ip6tables/nft）；脚本只补 v6 端口跳跃 REDIRECT
+# （net.sh 里与 v4 对称），其余不下 v6 规则。
 # 已有节点纯更新脚本不碰运行中的配置；重装/改配置/开关/更新核心重写 flags
 # 时自动补上 v6 地址（旧核心不支持双地址时会启动失败并走回滚还原）
 TUN_ADDR="10.9.0.1/24,fd09::1/64"
@@ -349,12 +350,13 @@ public_ip() { # $1 = 4|6
   printf '%s' "$ip"
 }
 
-make_link() { # $1 = IP（v6 自动加方括号）
-  local ip="$1" q host
+make_link() { # $1 = IP（v6 自动加方括号，节点名加 -V6 后缀区分）
+  local ip="$1" q host frag="$NAME"
   if [ "$LOOK" = "quic" ] && [ -n "$SNI" ]; then q="look=quic&sni=$SNI"; else q="obfs=quic"; fi
   if [ -n "$HOP" ] && [ "$HOP" != "off" ]; then q="$q&hop=$HOP"; fi
-  case "$ip" in *:*) host="[$ip]" ;; *) host="$ip" ;; esac
-  printf 'tsubasa://%s@%s:%s?%s#%s\n' "$PASSWORD" "$host" "$PORT" "$q" "$NAME"
+  # -V6 是纯 ASCII 后缀，直接拼在原名后，不影响名字里已有的特殊字符
+  case "$ip" in *:*) host="[$ip]"; frag="$NAME-V6" ;; *) host="$ip" ;; esac
+  printf 'tsubasa://%s@%s:%s?%s#%s\n' "$PASSWORD" "$host" "$PORT" "$q" "$frag"
 }
 
 # 列表模式展示：每个节点一行「序号. 节点名  UDP 端口」，下面 IPv4/IPv6 链接各一行。
@@ -468,7 +470,8 @@ write_netsh() {
   cat > "$NETSH" <<EOF || return 1
 #!/bin/sh
 # tsubasa-net: 端口跳跃重定向 + tsub0 FORWARD 放行（幂等；由 yamabiko-node-install.sh 生成）
-# 只管 IPv4：跳跃 REDIRECT 是 v4 的，v6 入站直达监听端口；内层 v6 转发/masquerade 由核心 gateway 自己下 ip6tables 规则
+# 跳跃 REDIRECT v4/v6 对称下：客户端带 hop 连跳跃端口，两族都要转发到监听端口，
+# 缺 v6 规则时 v6 入站无人转发、回 ICMPv6 port unreachable。内层 v6 转发/masquerade 由核心 gateway 自己下 ip6tables 规则
 PORT=$PORT
 HOP="$hopt"
 WAN_IF="$WAN_IF"
@@ -479,6 +482,16 @@ if [ -n "\$HOP" ]; then
   # 回读校验：精简内核/容器可能缺 xt_REDIRECT、multiport 模块，规则会静默写不进去
   iptables -t nat -C PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null \\
     || { echo "tsubasa-net: 端口跳跃 REDIRECT 规则写入失败（内核可能缺 xt_REDIRECT/multiport 模块）" >&2; fail=1; }
+  # IPv6 跳跃与 v4 对称。ip6tables 不可用/写不进去只警告不阻塞：v4 节点照常能用，
+  # 只是 v6 跳跃不可用（v6 直连监听端口不受影响）
+  if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -t nat -C PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null \\
+      || ip6tables -t nat -A PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null
+    ip6tables -t nat -C PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null \\
+      || echo "tsubasa-net: 警告 IPv6 端口跳跃 REDIRECT 规则写入失败（内核可能缺 ip6 nat/REDIRECT 模块），v6 跳跃不可用、v4 不受影响" >&2
+  else
+    echo "tsubasa-net: 警告 未找到 ip6tables，IPv6 端口跳跃未启用（v4 不受影响）" >&2
+  fi
 fi
 iptables -C FORWARD -i tsub0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i tsub0 -j ACCEPT
 iptables -C FORWARD -o tsub0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 2 -o tsub0 -j ACCEPT
@@ -787,6 +800,10 @@ do_uninstall() { # $1=confirm 时先二次确认（菜单用）；CLI 直接卸�
   if [ -n "$PORT" ] && [ -n "$WAN_IF" ] && [ -n "$HOP" ] && [ "$HOP" != "off" ]; then
     iptables -t nat -D PREROUTING -i "$WAN_IF" -p udp -m multiport \
       --dports "${HOP/-/:}" -j REDIRECT --to-ports "$PORT" 2>/dev/null || true
+    if command -v ip6tables >/dev/null 2>&1; then
+      ip6tables -t nat -D PREROUTING -i "$WAN_IF" -p udp -m multiport \
+        --dports "${HOP/-/:}" -j REDIRECT --to-ports "$PORT" 2>/dev/null || true
+    fi
   fi
   iptables -D FORWARD -i tsub0 -j ACCEPT 2>/dev/null || true
   iptables -D FORWARD -o tsub0 -j ACCEPT 2>/dev/null || true
