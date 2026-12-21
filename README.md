@@ -73,15 +73,17 @@ tun-addr = "10.9.0.2/24,fd09::2/64"
 
 已有节点纯更新脚本不会动运行中的配置；重装、改配置、切换开关或更新核心重写 flags 时会自动补上 v6 双地址（会重启服务），之后客户端加上面两行即可走 v6。当前 tun 地址在菜单 [9] 查看。分享链接的公网 IPv6 经 api6.ipify.org 等 v6 接口探测（旧版误用只有 A 记录的 api.ipify.org 导致探不到），接口全挂时兜底读本机网卡 global v6 地址。
 
-v6-only 机（无公网 IPv4）也能装：WAN 网卡自动取 v6 默认路由的网卡，分享链接只打印 IPv6 一行，net.sh 里 v4 跳跃/FORWARD 规则写不进去只警告不阻塞启动。注意这类节点没有 v4 出口，客户端内层 IPv4 流量无处可去，实际使用靠上面的 `route.ipv6 = "tunnel"` 走 v6（或主机另有 WARP 之类 v4 出口时以实际路由为准）。
+分享链接口径：**只有接口上有公网 IPv4 才出 v4+v6 双链接；没有公网 v4 一律只出 IPv6 一条**——纯 v6 机、WARP 做 v4 出口的机器、内网/NAT v4（接口地址是 10/172.16/192.168/100.64 CGNAT 等私网段）都只打印 IPv6 行，不拿私网地址或 NAT/WARP 出口 IP 拼假 v4 链接。1:1 NAT 映射公网 IP 但接口是私网地址的机器（如 OCI）按此口径也只出 IPv6。
+
+纯 v6 机必须有 v4 出口才能建节点：核心 `-gateway` 只看 main 表的 v4 默认路由，纯 v6（哪怕 v6 默认路由正常）找不到就直接退出、服务崩溃重启。给这类机器配 WARP 等 v4 出口后（wg-quick 策略路由、v4 默认只在表 51820 这类），脚本会自动把策略路由的 v4 默认镜像一条进 main 表（`default dev <出口网卡> metric 9999 proto 196`，高 metric 不抢原生默认；net.sh 在每次启动的 ExecStartPre/start_pre 里补，重启不丢，卸载时按签名清掉），入站走 v6、v4 出口走 WARP。main 表和策略路由都没有 v4 默认时，创建节点会明确报错提示先配 v4 出口，不会让服务进崩溃循环。内网 v4 机器只要 main 表有 v4 默认路由（经内网网关 NAT 出去）就能正常建，只是链接只出 IPv6。
 
 ## 它做什么
 
 - 查官方最新 Release，下载 `tsubasa-<版本>-linux-<架构>.tar.gz`，用官方 `SHA256SUMS-<版本>` 校验（只抽对应压缩包那一行喂 `sha256sum -c -`，BusyBox / GNU 都认，Alpine 不用装 coreutils；校验失败会把 sha256sum 原始输出打出来，区分哈希不一致和工具报错），取出 `tsubasa-tun` 装到 `/usr/local/bin/tsubasa-tun`（旧版备份为 `.bak`）
 - 写 `/etc/tsubasa/tun.env`（600）：密钥 + 启动 flags + 端口 / 跳跃 / SNI / 伪装 / 网卡 / 节点名 / 开关 / 核心版本，作为唯一状态源
-- 安装服务单元（systemd：`tsubasa-tun.service`；Alpine/OpenRC：`/etc/init.d/tsubasa-tun`，supervise-daemon 守护、日志落 `/var/log/tsubasa-tun.log`、开机自启）与 `/usr/local/bin/tsubasa-net.sh`（iptables/ip6tables 端口跳跃 REDIRECT 双栈对称 + tsub0 FORWARD 放行，规则写入后回读校验，缺 xt_REDIRECT 等模块会明确报错而不是静默失败；v6 规则写不进去只警告不阻塞 v4，v6-only 机上 v4 规则失败同样只警告不阻塞）
+- 安装服务单元（systemd：`tsubasa-tun.service`；Alpine/OpenRC：`/etc/init.d/tsubasa-tun`，supervise-daemon 守护、日志落 `/var/log/tsubasa-tun.log`、开机自启）与 `/usr/local/bin/tsubasa-net.sh`（先处理 v4 出口：main 表无 v4 默认但策略路由有则镜像进 main 表、都没有则报错退出不让核心崩溃循环；再下 iptables/ip6tables 端口跳跃 REDIRECT 双栈对称 + tsub0 FORWARD 放行，规则写入后回读校验，缺 xt_REDIRECT 等模块会明确报错而不是静默失败；v6 跳跃规则写不进去只警告不阻塞）
 - 启动并等 `tsub0` 起来；菜单创建成功后直接打印分享链接列表，也可在菜单 [2] 查看（列表模式：第一行节点名 + UDP 端口，IPv4 / IPv6 链接各一行，v6 链接节点名带 `-V6` 后缀）
-- ufw 已启用时自动放行端口（Alpine 无 ufw，自动跳过）；卸载时同步删除放行规则、服务单元、日志和快捷命令
+- ufw 已启用时自动放行端口（Alpine 无 ufw，自动跳过）；卸载时同步删除放行规则、镜像进 main 表的 v4 默认路由、服务单元、日志和快捷命令
 - 把脚本自身装为快捷命令 `/usr/local/bin/yb`
 
 ## 要求

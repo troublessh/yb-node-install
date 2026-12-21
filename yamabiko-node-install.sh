@@ -23,7 +23,10 @@
 #   --look quic|obfs  握手伪装，默认 quic；obfs（旧值 off 同义）走 -obfs
 #   --password PW     连接密钥，默认随机（重跑保留原有密钥）
 #   --wan-if IF       WAN 网卡，默认取默认路由的网卡（v4 优先，无 v4 默认路由
-#                     时取 v6 默认路由，v6-only 机不用手动指定）
+#                     时取 v6 默认路由，v6-only 机不用手动指定）。纯 v6 机必须
+#                     有 WARP 等 v4 出口：策略路由的 v4 默认会自动镜像进 main
+#                     表供核心 -gateway 用；无 v4 出口直接报错不创建。分享链接
+#                     只有接口有公网 v4 才出双链接，否则只出 IPv6 一条
 #   -h, --help        本帮助
 #
 # 核心二进制来自上游官方 AFK-in-RL/tsubasa 的 GitHub Release 最新版，
@@ -31,7 +34,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.4.3"
+SCRIPT_VER="2.4.4"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -57,6 +60,14 @@ TUN_ADDR="10.9.0.1/24,fd09::1/64"
 # ---- 全局状态（env 文件是唯一状态源，load_state 把它读进这些变量） ----
 NAME=""; PORT=""; HOP=""; SNI=""; LOOK=""; PASSWORD=""; WAN_IF=""
 FEC="on"; STREAMS="on"; MULTI="on"; CORE_VER=""
+# V4_EGRESS_IF: main 表无 v4 默认、靠策略路由（如 WARP wg-quick 表 51820）出
+# v4 时的出口网卡；net.sh 把这条默认镜像进 main 表供核心 -gateway 找路由。
+# 原生双栈/内网 v4 有 main 默认时为空。env 里持久化，卸载时据此清镜像路由
+V4_EGRESS_IF=""
+# 镜像路由签名：metric 9999 + proto 196（自定义协议号），与系统/用户路由区分，
+# net.sh 幂等检查、清旧镜像、卸载删除都认这个签名
+MIRROR_METRIC=9999
+MIRROR_PROTO=196
 ACTION=""
 
 # ---- 输出小工具 ----
@@ -210,6 +221,7 @@ load_state() {
   SNI=$(env_get YAMABIKO_SNI)
   LOOK=$(env_get YAMABIKO_LOOK)
   WAN_IF=$(env_get YAMABIKO_WAN_IF)
+  V4_EGRESS_IF=$(env_get YAMABIKO_V4_EGRESS_IF)
   PASSWORD=$(env_get TSUBASA_PASSWORD)
   FEC=$(env_get YAMABIKO_FEC);         [ -n "$FEC" ] || FEC="on"
   STREAMS=$(env_get YAMABIKO_STREAMS); [ -n "$STREAMS" ] || STREAMS="on"
@@ -272,6 +284,35 @@ valid_password() { # 进 tsubasa:// 链接，不许空白和 URL 分隔符
   [ -n "$1" ] && case "$1" in *[[:space:]@/?#]*) return 1 ;; *) return 0 ;; esac
 }
 
+# ---- IPv4 出口检测 ----
+# 核心 -gateway 只看 main 表的 v4 默认路由：纯 v6 机哪怕有 v6 默认路由，
+# 找不到 main v4 默认就 fatal 退出、服务 5 秒一轮崩溃重启（Bero 实测：
+# WARP 是 wg-quick 策略路由，v4 默认只在表 51820，main 表是空的）。
+# 口径：main 有原生 v4 默认（双栈/内网 NAT 都算）直接用；main 没有但策略
+# 路由表里有（WARP 这类），net.sh 镜像一条 default dev <出口> 进 main 表
+# （签名 metric/proto 见全局定义，ExecStartPre 每次启动都补，重启不丢）；
+# 两处都没有就是真没 v4 出口，创建时明确报错，不让服务进崩溃循环。
+native_v4_default_dev() { # main 表原生 v4 默认的网卡（排除脚本自己的镜像）
+  ip -4 route show table main 2>/dev/null | awk -v mp="proto $MIRROR_PROTO" -v mm="metric $MIRROR_METRIC" '
+    $1 == "default" && !(index($0, mp) && index($0, mm)) {
+      for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
+}
+policy_v4_default_dev() { # 策略路由表（非 main/local）里 v4 默认的网卡
+  ip -4 route show table all 2>/dev/null | awk '
+    $1 == "default" && $0 ~ / table / && $0 !~ / table (main|local)( |$)/ {
+      for (i = 1; i <= NF; i++) if ($i == "dev") {
+        if ($(i + 1) != "lo" && $(i + 1) != "tsub0") { print $(i + 1); exit } } }'
+}
+check_v4_egress() { # 成功时按需填 V4_EGRESS_IF；无 v4 出口报错返回 1
+  V4_EGRESS_IF=""
+  [ -n "$(native_v4_default_dev)" ] && return 0
+  V4_EGRESS_IF=$(policy_v4_default_dev)
+  [ -n "$V4_EGRESS_IF" ] && return 0
+  err "没有 IPv4 出口：main 表无 v4 默认路由，策略路由里也没有。纯 v6 机核心 -gateway 找不到 v4 默认路由会直接退出、服务崩溃重启"
+  err "请先给这台机配 WARP 等 v4 出口（wg-quick 策略路由即可，脚本会自动把默认路由镜像进 main 表），再创建节点"
+  return 1
+}
+
 validate_state() {
   valid_name "$NAME"       || { err "节点名不对（不能为空、不能有空白或 #）: $NAME"; return 1; }
   valid_port "$PORT"       || { err "端口不对（1-65535）: $PORT"; return 1; }
@@ -280,6 +321,7 @@ validate_state() {
   case "$LOOK" in quic|obfs) ;; *) err "伪装只能是 quic 或 obfs: $LOOK"; return 1 ;; esac
   valid_password "$PASSWORD" || { err "密钥不能为空、不能有空白或 @/?#"; return 1; }
   [ -n "$WAN_IF" ]         || { err "找不到默认路由网卡，用 --wan-if 指定"; return 1; }
+  check_v4_egress || return 1
   return 0
 }
 
@@ -327,7 +369,48 @@ detect_sni() {
   return 0
 }
 
-public_ip() { # $1 = 4|6
+# 私网/保留 v4 判断：10/8、172.16/12、192.168/16、100.64/10（CGNAT）、
+# 127/8、169.254/16、198.18/15（基准测试）、240/4。接口上只有这类地址
+# 说明公网入口不在 v4（纯 v6 / WARP 出口 / 内网 NAT），不生成 v4 链接
+is_private_v4() {
+  local a b
+  a="${1%%.*}"; b="${1#*.}"; b="${b%%.*}"
+  case "$a" in ''|*[!0-9]*) return 0 ;; esac
+  case "$b" in ''|*[!0-9]*) b=0 ;; esac
+  case "$a" in
+    10|127) return 0 ;;
+    172) [ "$b" -ge 16 ] && [ "$b" -le 31 ] && return 0 ;;
+    192) [ "$b" = "168" ] && return 0 ;;
+    100) [ "$b" -ge 64 ] && [ "$b" -le 127 ] && return 0 ;;
+    169) [ "$b" = "254" ] && return 0 ;;
+    198) { [ "$b" = "18" ] || [ "$b" = "19" ]; } && return 0 ;;
+    240|241|242|243|244|245|246|247|248|249|250|251|252|253|254|255) return 0 ;;
+    0) return 0 ;;
+  esac
+  return 1
+}
+
+# 入站公网 v4：读网卡 global 地址、滤掉私网段，优先 WAN 网卡。
+# 不用 curl 探出口 IP——WARP/NAT 出口的公网 IP 不是入站地址，
+# 拿它拼链接是假链接（纯 v6+WARP、内网 v4 机都中招）。
+# 1:1 NAT 映射公网 IP 但接口是私网地址的机器（如 OCI）按此口径也只出
+# IPv6 一条；接口真有公网 v4 才出双链接
+inbound_public_v4() {
+  local dev addr first=""
+  while read -r dev addr; do
+    is_private_v4 "$addr" && continue
+    [ "$dev" = "tsub0" ] && continue
+    if [ "$dev" = "$WAN_IF" ]; then printf '%s' "$addr"; return 0; fi
+    [ -n "$first" ] || first="$addr"
+  done <<EOF_ADDRS
+$(ip -4 addr show scope global 2>/dev/null | awk '
+    /^[0-9]+:/ { dev = $2; sub(/:$/, "", dev) }
+    /inet / { a = $2; sub(/\/.*/, "", a); print dev, a }')
+EOF_ADDRS
+  printf '%s' "$first"
+}
+
+public_ip() { # $1 = 6（v4 链接地址走 inbound_public_v4，不探出口）
   local ip="" url
   # 注意: api.ipify.org 只有 A 记录，curl -6 打它必失败（旧版探不到公网 v6 的根因）；
   # v6 必须用 api6.ipify.org 等双栈/v6 接口。逐个试，拿到合法地址才算数
@@ -351,17 +434,7 @@ public_ip() { # $1 = 4|6
     printf '%s' "$ip"
     return 0
   fi
-  # v6-only 机没有 v4 路由：直接返回空，别逐个 curl -4 白等三轮超时
-  # （route get 能覆盖策略路由/WARP 出口，不只看主表默认路由）
-  ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
-  [ -n "$ip" ] || return 0
-  for url in https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.co/ip; do
-    ip=$(curl -4 -fsS --max-time 5 "$url" 2>/dev/null | tr -d ' \r\n' || true)
-    case "$ip" in *.*.*.*) printf '%s' "$ip"; return 0 ;; esac
-    ip=""
-  done
-  ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
-  printf '%s' "$ip"
+  inbound_public_v4
 }
 
 make_link() { # $1 = IP（v6 自动加方括号，节点名加 -V6 后缀区分）
@@ -378,27 +451,20 @@ make_link() { # $1 = IP（v6 自动加方括号，节点名加 -V6 后缀区分�
 print_link() { # $1 = 4|6|both，默认 4
   load_state; fill_defaults
   [ -n "$(env_get TSUBASA_PASSWORD)" ] || die "还没有节点，先敲 yb 在菜单 [1] 创建"
-  local fam="${1:-4}" ip
+  local fam="${1:-4}" ip4="" ip6=""
   printf '1. %s  UDP %s\n' "$NAME" "$PORT"
-  if [ "$fam" = "4" ] || [ "$fam" = "both" ]; then
-    ip=$(public_ip 4)
-    if [ -n "$ip" ]; then
-      printf '   IPv4: %s\n' "$(make_link "$ip")"
-    elif [ "$fam" = "both" ]; then
-      # v6-only 机没有公网 v4：both 模式跳过 v4 行（与 v6 对称），
-      # 别打印一条带 <公网IPv4> 占位的假链接；单独要 v4 时保留占位提示
-      warn "   IPv4: （没探到公网 IPv4，跳过 v4 链接）"
-    else
-      printf '   IPv4: %s\n' "$(make_link "<公网IPv4>")"
-    fi
+  # 最终口径：只有接口有公网 v4 才出 v4+v6 双链接；没有公网 v4
+  # （纯 v6、WARP 出口、内网/NAT v4）一律只出 IPv6 一条，
+  # 不打印私网地址或出口 IP 拼的假 v4 链接，也不留 v4 占位行
+  [ "$fam" = "6" ] || ip4=$(inbound_public_v4)
+  [ "$fam" = "4" ] || ip6=$(public_ip 6)
+  if [ -z "$ip4" ] && [ "$fam" != "6" ] && [ -z "$ip6" ]; then
+    ip6=$(public_ip 6)
   fi
-  if [ "$fam" = "6" ] || [ "$fam" = "both" ]; then
-    ip=$(public_ip 6)
-    if [ -n "$ip" ]; then
-      printf '   IPv6: %s\n' "$(make_link "$ip")"
-    else
-      warn "   IPv6: （没探到公网 IPv6，跳过 v6 链接）"
-    fi
+  [ -n "$ip4" ] && printf '   IPv4: %s\n' "$(make_link "$ip4")"
+  [ -n "$ip6" ] && printf '   IPv6: %s\n' "$(make_link "$ip6")"
+  if [ -z "$ip4" ] && [ -z "$ip6" ]; then
+    warn "   （没探到公网 IPv4/IPv6，链接生成不了，检查网卡地址）"
   fi
 }
 
@@ -488,6 +554,7 @@ YAMABIKO_HOP=$HOP
 YAMABIKO_SNI=$SNI
 YAMABIKO_LOOK=$LOOK
 YAMABIKO_WAN_IF=$WAN_IF
+YAMABIKO_V4_EGRESS_IF=$V4_EGRESS_IF
 YAMABIKO_NODE_NAME=$NAME
 YAMABIKO_FEC=$FEC
 YAMABIKO_STREAMS=$STREAMS
@@ -504,18 +571,57 @@ write_netsh() {
   mkdir -p "$(dirname "$NETSH")"
   cat > "$NETSH" <<EOF || return 1
 #!/bin/sh
-# tsubasa-net: 端口跳跃重定向 + tsub0 FORWARD 放行（幂等；由 yamabiko-node-install.sh 生成）
+# tsubasa-net: v4 出口镜像路由 + 端口跳跃重定向 + tsub0 FORWARD 放行
+# （幂等；由 yamabiko-node-install.sh 生成，systemd ExecStartPre / OpenRC
+# start_pre 每次启动都跑，重启后镜像路由自动补回）
 # 跳跃 REDIRECT v4/v6 对称下：客户端带 hop 连跳跃端口，两族都要转发到监听端口，
 # 缺 v6 规则时 v6 入站无人转发、回 ICMPv6 port unreachable。内层 v6 转发/masquerade 由核心 gateway 自己下 ip6tables 规则
 PORT=$PORT
 HOP="$hopt"
 WAN_IF="$WAN_IF"
+MIRROR_METRIC=$MIRROR_METRIC
+MIRROR_PROTO=$MIRROR_PROTO
 fail=0
-# v6-only 机没有 v4 默认路由，iptables 可能不可用/写不进去：v4 规则失败只警告
-# 不阻塞服务启动（与下面 v6 规则失败只警告对称）。有 v4 默认路由时仍按失败处理，
-# 保证双栈机上缺 xt_REDIRECT 等模块能被明确报出来
+# ---- v4 出口镜像 ----
+# 核心 -gateway 只看 main 表 v4 默认路由。main 有原生默认（双栈/内网 NAT）
+# 直接用并清掉旧镜像；main 没有但策略路由表有（纯 v6 + WARP wg-quick 表
+# 51820 这类），镜像一条 default dev <出口> 进 main（签名 metric/proto，
+# 高 metric 不抢原生默认），v4 出口走 WARP、入站走 v6；两处都没有说明
+# 真没 v4 出口，明确报错退出，不让核心 fatal 进崩溃重启循环
+mirror_devs() {
+  ip -4 route show table main 2>/dev/null | awk -v mp="proto \$MIRROR_PROTO" -v mm="metric \$MIRROR_METRIC" '
+    \$1 == "default" && index(\$0, mp) && index(\$0, mm) {
+      for (i = 1; i <= NF; i++) if (\$i == "dev") print \$(i + 1) }'
+}
+native_dev=\$(ip -4 route show table main 2>/dev/null | awk -v mp="proto \$MIRROR_PROTO" -v mm="metric \$MIRROR_METRIC" '
+  \$1 == "default" && !(index(\$0, mp) && index(\$0, mm)) {
+    for (i = 1; i <= NF; i++) if (\$i == "dev") { print \$(i + 1); exit } }')
+if [ -n "\$native_dev" ]; then
+  for d in \$(mirror_devs); do
+    ip route del default dev "\$d" table main metric "\$MIRROR_METRIC" proto "\$MIRROR_PROTO" 2>/dev/null || true
+  done
+else
+  policy_dev=\$(ip -4 route show table all 2>/dev/null | awk '
+    \$1 == "default" && \$0 ~ / table / && \$0 !~ / table (main|local)( |\$)/ {
+      for (i = 1; i <= NF; i++) if (\$i == "dev") {
+        if (\$(i + 1) != "lo" && \$(i + 1) != "tsub0") { print \$(i + 1); exit } } }')
+  if [ -z "\$policy_dev" ]; then
+    echo "tsubasa-net: 没有 IPv4 出口（main 表和策略路由均无 v4 默认路由），核心 -gateway 无法启动；纯 v6 机请先配 WARP 等 v4 出口再启动节点" >&2
+    exit 1
+  fi
+  # 清指向其他网卡的旧镜像（出口网卡换名/换隧道时不留僵尸默认）
+  for d in \$(mirror_devs); do
+    [ "\$d" = "\$policy_dev" ] || ip route del default dev "\$d" table main metric "\$MIRROR_METRIC" proto "\$MIRROR_PROTO" 2>/dev/null || true
+  done
+  if ! mirror_devs | grep -qx "\$policy_dev"; then
+    ip route add default dev "\$policy_dev" table main metric "\$MIRROR_METRIC" proto "\$MIRROR_PROTO" \
+      || { echo "tsubasa-net: 镜像 v4 默认路由进 main 表失败（dev \$policy_dev）" >&2; exit 1; }
+    echo "tsubasa-net: 已镜像策略路由 v4 默认进 main 表（dev \$policy_dev，v4 出口走该隧道）" >&2
+  fi
+fi
+# 走到这里必有 v4 出口（原生或镜像），v4 规则写失败按阻塞处理，
+# 保证缺 xt_REDIRECT 等模块能被明确报出来
 HAVE_V4=1
-ip -4 route show default 2>/dev/null | grep -q . || HAVE_V4=0
 if [ -n "\$HOP" ]; then
   iptables -t nat -C PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null \\
     || iptables -t nat -A PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT"
@@ -850,6 +956,17 @@ do_uninstall() { # $1=confirm 时先二次确认（菜单用）；CLI 直接卸�
   fi
   iptables -D FORWARD -i tsub0 -j ACCEPT 2>/dev/null || true
   iptables -D FORWARD -o tsub0 -j ACCEPT 2>/dev/null || true
+  # 清脚本镜像进 main 表的 v4 默认路由（纯 v6+WARP 机，签名 metric/proto；
+  # env 里记的出口网卡可能已换名，按签名扫 main 表删干净）
+  if command -v ip >/dev/null 2>&1; then
+    ip -4 route show table main 2>/dev/null | awk -v mp="proto $MIRROR_PROTO" -v mm="metric $MIRROR_METRIC" '
+      $1 == "default" && index($0, mp) && index($0, mm) {
+        for (i = 1; i <= NF; i++) if ($i == "dev") print $(i + 1) }' \
+    | while read -r d; do
+        [ -n "$d" ] && ip route del default dev "$d" table main \
+          metric "$MIRROR_METRIC" proto "$MIRROR_PROTO" 2>/dev/null || true
+      done
+  fi
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
     [ -n "$PORT" ] && ufw delete allow "$PORT/udp" >/dev/null 2>&1 || true
     if [ -n "$HOP" ] && [ "$HOP" != "off" ]; then
@@ -1094,6 +1211,9 @@ printf ' 端口跳跃: %s\n' "$HOP"
 printf ' 伪装: %s\n' "$LOOK"
 printf ' SNI: %s\n' "$SNI"
 printf ' WAN 网卡: %s\n' "$WAN_IF"
+if [ -n "$V4_EGRESS_IF" ]; then
+printf ' v4 出口: %s（策略路由/WARP，默认路由已镜像进 main 表；无公网 v4，链接只出 IPv6）\n' "$V4_EGRESS_IF"
+fi
 local tun_addr
 tun_addr=$(env_get TSUBASA_FLAGS | sed -n 's/.*-tun-addr \([^ ]*\).*/\1/p')
 printf ' tun 地址: %s\n' "${tun_addr:-$TUN_ADDR}"
