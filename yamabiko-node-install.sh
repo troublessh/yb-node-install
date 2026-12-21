@@ -34,7 +34,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.4.4"
+SCRIPT_VER="2.4.5"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -477,11 +477,14 @@ detect_arch() {
   esac
 }
 
-latest_tag() { # 查官方最新 release 的 tag，如 v300.04
-  curl -fsSL --retry 3 --connect-timeout 15 \
-    -H 'Accept: application/vnd.github+json' \
-    "https://api.github.com/repos/$UPSTREAM_REPO/releases/latest" 2>/dev/null \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+latest_tag() { # 查官方最新 release 的 tag，如 v301.01
+  # 不走 api.github.com：未认证额度 60 次/小时按出口 IP 算，WARP 等共享
+  # 出口额度常被别人打满报 403。releases/latest 跳转的 Location 带 tag，
+  # 不占 API 额度，下载本来也走 github.com
+  curl -fsSI --retry 3 --connect-timeout 15 \
+    "https://github.com/$UPSTREAM_REPO/releases/latest" 2>/dev/null \
+    | tr -d '\r' \
+    | sed -n 's#^[Ll]ocation:.*/releases/tag/\([^[:space:]]*\).*#\1#p' | head -n 1
 }
 
 # download_core TAG -> 把官方 tsubasa-tun 装到 $BIN（旧版备份 $BIN.bak），更新 CORE_VER
@@ -877,7 +880,7 @@ do_install() {
   local tag
   progress "安装中: 查询官方最新版 ..."
   tag=$(latest_tag)
-  [ -n "$tag" ] || die "查不到官方最新版（GitHub API 不通或被限流），稍后再试"
+  [ -n "$tag" ] || die "查不到官方最新版（连不上 GitHub），稍后再试"
   download_core "$tag" || die "核心下载/校验失败，见上"
 
   apply_with_rollback || die "服务启动失败，见上日志"
@@ -986,7 +989,7 @@ do_update_core() {
   load_state
   local tag
   tag=$(latest_tag)
-  [ -n "$tag" ] || { err "查不到官方最新版（GitHub API 不通或被限流）"; return 1; }
+  [ -n "$tag" ] || { err "查不到官方最新版（连不上 GitHub）"; return 1; }
   say "当前核心: ${CORE_VER:-未知}   官方最新: $tag"
   if [ "$tag" = "$CORE_VER" ]; then
     local ans

@@ -79,7 +79,7 @@ tun-addr = "10.9.0.2/24,fd09::2/64"
 
 ## 它做什么
 
-- 查官方最新 Release，下载 `tsubasa-<版本>-linux-<架构>.tar.gz`，用官方 `SHA256SUMS-<版本>` 校验（只抽对应压缩包那一行喂 `sha256sum -c -`，BusyBox / GNU 都认，Alpine 不用装 coreutils；校验失败会把 sha256sum 原始输出打出来，区分哈希不一致和工具报错），取出 `tsubasa-tun` 装到 `/usr/local/bin/tsubasa-tun`（旧版备份为 `.bak`）
+- 查官方最新 Release（走 `releases/latest` 跳转拿 tag，不用 GitHub API，WARP 等共享出口不会被 API 限流卡住），下载 `tsubasa-<版本>-linux-<架构>.tar.gz`，用官方 `SHA256SUMS-<版本>` 校验（只抽对应压缩包那一行喂 `sha256sum -c -`，BusyBox / GNU 都认，Alpine 不用装 coreutils；校验失败会把 sha256sum 原始输出打出来，区分哈希不一致和工具报错），取出 `tsubasa-tun` 装到 `/usr/local/bin/tsubasa-tun`（旧版备份为 `.bak`）
 - 写 `/etc/tsubasa/tun.env`（600）：密钥 + 启动 flags + 端口 / 跳跃 / SNI / 伪装 / 网卡 / 节点名 / 开关 / 核心版本，作为唯一状态源
 - 安装服务单元（systemd：`tsubasa-tun.service`；Alpine/OpenRC：`/etc/init.d/tsubasa-tun`，supervise-daemon 守护、日志落 `/var/log/tsubasa-tun.log`、开机自启）与 `/usr/local/bin/tsubasa-net.sh`（先处理 v4 出口：main 表无 v4 默认但策略路由有则镜像进 main 表、都没有则报错退出不让核心崩溃循环；再下 iptables/ip6tables 端口跳跃 REDIRECT 双栈对称 + tsub0 FORWARD 放行，规则写入后回读校验，缺 xt_REDIRECT 等模块会明确报错而不是静默失败；v6 跳跃规则写不进去只警告不阻塞）
 - 启动并等 `tsub0` 起来；菜单创建成功后直接打印分享链接列表，也可在菜单 [2] 查看（列表模式：第一行节点名 + UDP 端口，IPv4 / IPv6 链接各一行，v6 链接节点名带 `-V6` 后缀）
