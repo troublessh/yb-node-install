@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/troublessh/yb-node-install/main/yam
 | --- | --- |
 | 节点管理 | [1] 创建 / 重装节点（只问节点名、回车随机，其余全默认，成功打印分享链接） · [2] 查看分享链接（列表模式：节点名 + UDP 端口一行，IPv4 / IPv6 链接各一行，v6 链接节点名带 `-V6` 后缀区分） · [3] 修改节点配置（节点名 / 端口 / 跳跃含关闭 / 伪装 quic↔obfs / 重置密钥 / WAN 网卡；SNI 按出口地自动选定，不提供手动配置） · [4] 功能开关（FEC / streams / multi 多客户端） |
 | 服务控制 | [5] 重启 · [6] 停止 / 启动 · [7] 运行状态概览（状态 / 时长 / 监听 / tsub0 / 最近日志） · [8] 实时日志（Ctrl+C 返回菜单） |
-| 配置与更新 | [9] 查看当前配置（密钥打码） · [10] 更新核心（查官方最新版，sha256 校验，失败回滚） · [11] 更新脚本（成功后自动退出，重新敲 `yb` 进新版） |
+| 配置与更新 | [9] 查看当前配置（密钥打码） · [10] 更新核心（查官方最新版，sha256 校验，更新后自动重启服务并验证，失败回滚） · [11] 更新脚本（成功后自动退出，重新敲 `yb` 进新版） |
 | 核心管理 | [12] 卸载节点（二次确认，连 ufw 放行和快捷命令一起清） |
 
 改配置不重新下载二进制：改前备份，重启后验证 `tsub0`，起不来自动还原旧配置。
@@ -55,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/troublessh/yb-node-install/main/yam
 | `--sni NAME` | 握手伪装域名高级覆盖（菜单不暴露） | 创建时按出口地自动探测选定，探测失败兜底 `www.cloudflare.com` |
 | `--look quic / obfs` | 握手伪装；`obfs`（旧值 `off` 同义）走 `-obfs -obfs-prefix none` | `quic` |
 | `--password PW` | 连接密钥 | 随机生成（重跑保留） |
-| `--wan-if IF` | WAN 网卡 | 默认路由网卡 |
+| `--wan-if IF` | WAN 网卡 | 默认路由网卡（v4 优先，无 v4 默认路由时取 v6 默认路由，v6-only 机不用手动指定） |
 | `--status` / `--link` / `--uninstall` | 查状态 / 打印链接列表（节点名 + 端口，v4/v6 各一行） / 卸载 | |
 
 重跑是幂等的：没显式给的参数和密钥沿用上一次的值，已装节点的旧端口不会被强制改成高位端口。安装过程只有一行动态进度（检查系统 / 探测出口地 / 下载核心 / 校验 / 启动服务），不刷屏，失败才报错。功能开关（FEC / streams / multi）默认全开，在菜单 [4] 里切换。其中 multi 是多客户端（一个节点服务多个客户端），不是多路径。注意 FEC 必须两端一致，分享链接不带 fec：在菜单 [4] 切换 FEC 后，客户端 fec 需同步开关，请重新导入链接或改客户端配置。
@@ -73,11 +73,13 @@ tun-addr = "10.9.0.2/24,fd09::2/64"
 
 已有节点纯更新脚本不会动运行中的配置；重装、改配置、切换开关或更新核心重写 flags 时会自动补上 v6 双地址（会重启服务），之后客户端加上面两行即可走 v6。当前 tun 地址在菜单 [9] 查看。分享链接的公网 IPv6 经 api6.ipify.org 等 v6 接口探测（旧版误用只有 A 记录的 api.ipify.org 导致探不到），接口全挂时兜底读本机网卡 global v6 地址。
 
+v6-only 机（无公网 IPv4）也能装：WAN 网卡自动取 v6 默认路由的网卡，分享链接只打印 IPv6 一行，net.sh 里 v4 跳跃/FORWARD 规则写不进去只警告不阻塞启动。注意这类节点没有 v4 出口，客户端内层 IPv4 流量无处可去，实际使用靠上面的 `route.ipv6 = "tunnel"` 走 v6（或主机另有 WARP 之类 v4 出口时以实际路由为准）。
+
 ## 它做什么
 
-- 查官方最新 Release，下载 `tsubasa-<版本>-linux-<架构>.tar.gz`，用官方 `SHA256SUMS-<版本>` 校验，取出 `tsubasa-tun` 装到 `/usr/local/bin/tsubasa-tun`（旧版备份为 `.bak`）
+- 查官方最新 Release，下载 `tsubasa-<版本>-linux-<架构>.tar.gz`，用官方 `SHA256SUMS-<版本>` 校验（只抽对应压缩包那一行喂 `sha256sum -c -`，BusyBox / GNU 都认，Alpine 不用装 coreutils；校验失败会把 sha256sum 原始输出打出来，区分哈希不一致和工具报错），取出 `tsubasa-tun` 装到 `/usr/local/bin/tsubasa-tun`（旧版备份为 `.bak`）
 - 写 `/etc/tsubasa/tun.env`（600）：密钥 + 启动 flags + 端口 / 跳跃 / SNI / 伪装 / 网卡 / 节点名 / 开关 / 核心版本，作为唯一状态源
-- 安装服务单元（systemd：`tsubasa-tun.service`；Alpine/OpenRC：`/etc/init.d/tsubasa-tun`，supervise-daemon 守护、日志落 `/var/log/tsubasa-tun.log`、开机自启）与 `/usr/local/bin/tsubasa-net.sh`（iptables/ip6tables 端口跳跃 REDIRECT 双栈对称 + tsub0 FORWARD 放行，规则写入后回读校验，缺 xt_REDIRECT 等模块会明确报错而不是静默失败；v6 规则写不进去只警告不阻塞 v4）
+- 安装服务单元（systemd：`tsubasa-tun.service`；Alpine/OpenRC：`/etc/init.d/tsubasa-tun`，supervise-daemon 守护、日志落 `/var/log/tsubasa-tun.log`、开机自启）与 `/usr/local/bin/tsubasa-net.sh`（iptables/ip6tables 端口跳跃 REDIRECT 双栈对称 + tsub0 FORWARD 放行，规则写入后回读校验，缺 xt_REDIRECT 等模块会明确报错而不是静默失败；v6 规则写不进去只警告不阻塞 v4，v6-only 机上 v4 规则失败同样只警告不阻塞）
 - 启动并等 `tsub0` 起来；菜单创建成功后直接打印分享链接列表，也可在菜单 [2] 查看（列表模式：第一行节点名 + UDP 端口，IPv4 / IPv6 链接各一行，v6 链接节点名带 `-V6` 后缀）
 - ufw 已启用时自动放行端口（Alpine 无 ufw，自动跳过）；卸载时同步删除放行规则、服务单元、日志和快捷命令
 - 把脚本自身装为快捷命令 `/usr/local/bin/yb`

@@ -22,7 +22,8 @@
 #   --sni NAME        握手伪装域名高级覆盖（菜单不暴露）；不给则按出口地自动探测选定
 #   --look quic|obfs  握手伪装，默认 quic；obfs（旧值 off 同义）走 -obfs
 #   --password PW     连接密钥，默认随机（重跑保留原有密钥）
-#   --wan-if IF       WAN 网卡，默认取默认路由的网卡
+#   --wan-if IF       WAN 网卡，默认取默认路由的网卡（v4 优先，无 v4 默认路由
+#                     时取 v6 默认路由，v6-only 机不用手动指定）
 #   -h, --help        本帮助
 #
 # 核心二进制来自上游官方 AFK-in-RL/tsubasa 的 GitHub Release 最新版，
@@ -30,7 +31,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.4.2"
+SCRIPT_VER="2.4.3"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -240,7 +241,11 @@ fill_defaults() {
   [ -n "$SNI" ] || SNI="www.cloudflare.com"
   [ -n "$LOOK" ] || LOOK="quic"
   if [ -z "$WAN_IF" ]; then
+    # v4 默认路由优先；v6-only 机没有 v4 默认路由，兜底查 v6（旧版只查 v4，
+    # 纯 v6 机上取空、校验直接报错，Bero 实测）。WAN_IF 只用于跳跃 REDIRECT
+    # 的 -i 匹配，v6 默认路由的网卡正是入站网卡
     WAN_IF=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    [ -n "$WAN_IF" ] || WAN_IF=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
   fi
   if [ -z "$PASSWORD" ]; then
     PASSWORD=$(od -An -tx1 -N12 /dev/urandom | tr -d ' \n')
@@ -308,6 +313,8 @@ sni_for_country() { # $1=国家代码（ISO 3166-1 alpha-2）-> SNI 域名，未
 # 否则查出口国家选 SNI，探测失败静默留空，由 fill_defaults 兜底 www.cloudflare.com
 detect_sni() {
   [ -n "$SNI" ] && return 0
+  # 不指定地址族：v6-only 机走 ipapi.co 的 AAAA；ip-api.com 兜底是 v4-only，
+  # 纯 v6 机上会超时失败并静默落到 fill_defaults 的 cloudflare 兜底，不阻塞
   progress "安装中: 探测出口地 ..."
   local cc=""
   cc=$(curl -fsS --max-time 5 https://ipapi.co/country/ 2>/dev/null | tr -d ' \r\n' || true)
@@ -325,11 +332,14 @@ public_ip() { # $1 = 4|6
   # 注意: api.ipify.org 只有 A 记录，curl -6 打它必失败（旧版探不到公网 v6 的根因）；
   # v6 必须用 api6.ipify.org 等双栈/v6 接口。逐个试，拿到合法地址才算数
   if [ "$1" = "6" ]; then
+    # 没有 v6 路由就别逐个 curl -6 白等超时，直接落到下面读网卡地址的兜底
+    if ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1; then
     for url in https://api6.ipify.org https://ipv6.icanhazip.com https://ifconfig.co/ip; do
       ip=$(curl -6 -fsS --max-time 5 "$url" 2>/dev/null | tr -d ' \r\n' || true)
       case "$ip" in *:*:*) printf '%s' "$ip"; return 0 ;; esac
       ip=""
     done
+    fi
     # 接口全挂时兜底读本机网卡 global v6（排除 ULA fd09::/链路本地，优先 WAN 网卡）
     ip=$(ip -6 addr show scope global 2>/dev/null | awk -v wan="$WAN_IF" '
       /^[0-9]+:/ { dev=$2; sub(/:$/, "", dev) }
@@ -341,6 +351,10 @@ public_ip() { # $1 = 4|6
     printf '%s' "$ip"
     return 0
   fi
+  # v6-only 机没有 v4 路由：直接返回空，别逐个 curl -4 白等三轮超时
+  # （route get 能覆盖策略路由/WARP 出口，不只看主表默认路由）
+  ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
+  [ -n "$ip" ] || return 0
   for url in https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.co/ip; do
     ip=$(curl -4 -fsS --max-time 5 "$url" 2>/dev/null | tr -d ' \r\n' || true)
     case "$ip" in *.*.*.*) printf '%s' "$ip"; return 0 ;; esac
@@ -367,8 +381,16 @@ print_link() { # $1 = 4|6|both，默认 4
   local fam="${1:-4}" ip
   printf '1. %s  UDP %s\n' "$NAME" "$PORT"
   if [ "$fam" = "4" ] || [ "$fam" = "both" ]; then
-    ip=$(public_ip 4); [ -n "$ip" ] || ip="<公网IPv4>"
-    printf '   IPv4: %s\n' "$(make_link "$ip")"
+    ip=$(public_ip 4)
+    if [ -n "$ip" ]; then
+      printf '   IPv4: %s\n' "$(make_link "$ip")"
+    elif [ "$fam" = "both" ]; then
+      # v6-only 机没有公网 v4：both 模式跳过 v4 行（与 v6 对称），
+      # 别打印一条带 <公网IPv4> 占位的假链接；单独要 v4 时保留占位提示
+      warn "   IPv4: （没探到公网 IPv4，跳过 v4 链接）"
+    else
+      printf '   IPv4: %s\n' "$(make_link "<公网IPv4>")"
+    fi
   fi
   if [ "$fam" = "6" ] || [ "$fam" = "both" ]; then
     ip=$(public_ip 6)
@@ -413,8 +435,21 @@ download_core() {
     err "下载官方校验文件失败: $base/$sums"; rm -rf "$tmp"; return 1
   fi
   progress "安装中: 校验核心 sha256 ..."
-  if ! (cd "$tmp" && sha256sum -c --ignore-missing "$sums" >/dev/null 2>&1); then
-    err "sha256 校验失败（与官方 $sums 不一致），已中止"; rm -rf "$tmp"; return 1
+  # 只抽本压缩包那一行校验：整表校验要 --ignore-missing 跳过没下载的文件，
+  # 那是 GNU coreutils 专有选项，Alpine 的 BusyBox sha256sum 不认会直接报错
+  # （旧版还把 stderr 吞了，误报成哈希不一致）。单行喂 -c - 两边都认
+  local sum_line sum_out
+  sum_line=$(awk -v f="$archive" '$2 == f || $2 == "*" f { print; exit }' "$tmp/$sums")
+  if [ -z "$sum_line" ]; then
+    err "官方 $sums 里没有 $archive 的校验行，已中止"; rm -rf "$tmp"; return 1
+  fi
+  if ! sum_out=$(cd "$tmp" && printf '%s\n' "$sum_line" | sha256sum -c - 2>&1); then
+    err "sha256 校验失败，已中止。sha256sum 输出: $sum_out"
+    case "$sum_out" in
+      *FAILED*) err "哈希与官方 $sums 不一致，下载可能不完整，重跑一次试试" ;;
+      *) err "校验工具本身报错（不是哈希不一致），把上面这行发出来看看" ;;
+    esac
+    rm -rf "$tmp"; return 1
   fi
   if ! tar -xzf "$tmp/$archive" -C "$tmp"; then
     err "解压失败: $archive"; rm -rf "$tmp"; return 1
@@ -476,12 +511,17 @@ PORT=$PORT
 HOP="$hopt"
 WAN_IF="$WAN_IF"
 fail=0
+# v6-only 机没有 v4 默认路由，iptables 可能不可用/写不进去：v4 规则失败只警告
+# 不阻塞服务启动（与下面 v6 规则失败只警告对称）。有 v4 默认路由时仍按失败处理，
+# 保证双栈机上缺 xt_REDIRECT 等模块能被明确报出来
+HAVE_V4=1
+ip -4 route show default 2>/dev/null | grep -q . || HAVE_V4=0
 if [ -n "\$HOP" ]; then
   iptables -t nat -C PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null \\
     || iptables -t nat -A PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT"
   # 回读校验：精简内核/容器可能缺 xt_REDIRECT、multiport 模块，规则会静默写不进去
   iptables -t nat -C PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null \\
-    || { echo "tsubasa-net: 端口跳跃 REDIRECT 规则写入失败（内核可能缺 xt_REDIRECT/multiport 模块）" >&2; fail=1; }
+    || { echo "tsubasa-net: 端口跳跃 REDIRECT 规则写入失败（内核可能缺 xt_REDIRECT/multiport 模块）" >&2; [ "\$HAVE_V4" = "1" ] && fail=1; }
   # IPv6 跳跃与 v4 对称。ip6tables 不可用/写不进去只警告不阻塞：v4 节点照常能用，
   # 只是 v6 跳跃不可用（v6 直连监听端口不受影响）
   if command -v ip6tables >/dev/null 2>&1; then
@@ -496,7 +536,7 @@ fi
 iptables -C FORWARD -i tsub0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i tsub0 -j ACCEPT
 iptables -C FORWARD -o tsub0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 2 -o tsub0 -j ACCEPT
 iptables -C FORWARD -i tsub0 -j ACCEPT 2>/dev/null \\
-  || { echo "tsubasa-net: FORWARD 放行规则写入失败" >&2; fail=1; }
+  || { echo "tsubasa-net: FORWARD 放行规则写入失败" >&2; [ "\$HAVE_V4" = "1" ] && fail=1; }
 exit \$fail
 EOF
   chmod 755 "$NETSH"
@@ -677,6 +717,9 @@ ensure_deps() {
   # 核心 gateway 给内层 v6 做 masquerade 要用 ip6tables（与 iptables 同包）
   command -v ip6tables >/dev/null 2>&1 || need+=(iptables)
   command -v ip >/dev/null 2>&1 || need+=(iproute2)
+  # Alpine 的 BusyBox ip 能骗过上一行，但功能残缺（scope 等参数不全）且没有 ss；
+  # ss 缺失就补 iproute2，保证 ip 是完整版
+  command -v ss >/dev/null 2>&1 || need+=(iproute2)
   command -v tar >/dev/null 2>&1 || need+=(tar)
   # Alpine 上脚本自身靠 bash 跑（默认只有 ash），顺带保证 bash 在
   if [ "$INIT" = "openrc" ] && ! command -v bash >/dev/null 2>&1; then need+=(bash); fi
@@ -781,7 +824,7 @@ do_status() {
   printf ' 核心: %s\n' "${CORE_VER:-未知}"
   say " 最近日志:"
   show_logs_tail 5
-  print_link 4
+  print_link both
   return 0
 }
 
@@ -836,7 +879,19 @@ do_update_core() {
   fi
   download_core "$tag" || return 1
   if apply_with_rollback; then
-    ok "== 核心已更新到 $CORE_VER，服务运行正常"
+    # apply 里已重启过一次，但真机实测更新后客户端仍连不上、手动再重启才好：
+    # 核心替换完成后明确再重启一次并验证，确保新二进制干净接管监听与会话。
+    # （节点未创建时上面 is_installed 已拦下，不会走到这里；OpenRC 走 svc_action 同理。）
+    progress "更新中: 重启服务 ..."
+    if svc_action restart && wait_service; then
+      progress_clear
+      ok "== 核心已更新到 $CORE_VER，服务已重启，运行正常"
+    else
+      progress_clear
+      err "核心已更新到 $CORE_VER，但重启后服务异常，请手动重启或看日志: $(log_hint)"
+      show_logs_tail >&2
+      return 1
+    fi
   else
     warn "新核心没跑起来，尝试回滚旧二进制..."
     if [ -f "$BIN.bak" ]; then
