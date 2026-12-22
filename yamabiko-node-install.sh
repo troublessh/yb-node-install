@@ -31,10 +31,13 @@
 #
 # 核心二进制来自上游官方 AFK-in-RL/tsubasa 的 GitHub Release 最新版，
 # 下载对应架构的 tar.gz 并用官方 SHA256SUMS 校验。
+# 注意代际：版本号第一段按 10 跳变（300/301 同代互通，310 是新一代），
+# 跨代时服务端与 yamabiko 客户端必须一起升级，旧客户端连不上新服务端
+# （分享链接本身不变）。更新核心/重装跨代时脚本会先警告并要确认。
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.4.5"
+SCRIPT_VER="2.5.0"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -439,7 +442,10 @@ public_ip() { # $1 = 6（v4 链接地址走 inbound_public_v4，不探出口）
 
 make_link() { # $1 = IP（v6 自动加方括号，节点名加 -V6 后缀区分）
   local ip="$1" q host frag="$NAME"
-  if [ "$LOOK" = "quic" ] && [ -n "$SNI" ]; then q="look=quic&sni=$SNI"; else q="obfs=quic"; fi
+  # obfs 模式链接写 obfs=tls：yamabiko 解析器只认 obfs=tls|none，且
+  # obfs=none 表示不开混淆；tls 表示开混淆，前缀两端可不一致、互认解码
+  # （服务端 -obfs-prefix none 照常）。旧版误写 obfs=quic 会被直接拒绝
+  if [ "$LOOK" = "quic" ] && [ -n "$SNI" ]; then q="look=quic&sni=$SNI"; else q="obfs=tls"; fi
   if [ -n "$HOP" ] && [ "$HOP" != "off" ]; then q="$q&hop=$HOP"; fi
   # -V6 是纯 ASCII 后缀，直接拼在原名后，不影响名字里已有的特殊字符
   case "$ip" in *:*) host="[$ip]"; frag="$NAME-V6" ;; *) host="$ip" ;; esac
@@ -477,7 +483,7 @@ detect_arch() {
   esac
 }
 
-latest_tag() { # 查官方最新 release 的 tag，如 v301.01
+latest_tag() { # 查官方最新 release 的 tag，如 v310.29
   # 不走 api.github.com：未认证额度 60 次/小时按出口 IP 算，WARP 等共享
   # 出口额度常被别人打满报 403。releases/latest 跳转的 Location 带 tag，
   # 不占 API 额度，下载本来也走 github.com
@@ -485,6 +491,40 @@ latest_tag() { # 查官方最新 release 的 tag，如 v301.01
     "https://github.com/$UPSTREAM_REPO/releases/latest" 2>/dev/null \
     | tr -d '\r' \
     | sed -n 's#^[Ll]ocation:.*/releases/tag/\([^[:space:]]*\).*#\1#p' | head -n 1
+}
+
+# core_generation TAG -> 代际号（第一段向下取整到十位：300/301 同代，
+# 310 新一代；官方口径第一段按 10 跳变才换线缆协议）。认不出的 tag
+# （如 1.0.0-rc.3）输出空，按跨代处理、宁可多警告一次
+core_generation() {
+  local v="${1#v}" major
+  major="${v%%.*}"
+  case "$major" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$major" -ge 100 ] || return 0
+  printf '%s' "$((major / 10 * 10))"
+}
+
+# confirm_generation_jump OLD NEW -> 跨代升级前警告确认；同代/新装直接放行。
+# 跨代后旧 yamabiko 客户端连不上（日志会写明代际不符），必须两端一起升；
+# 分享链接不变、不用重新导入。终端里要用户确认；非终端（自动化）只警告
+# 不阻塞，避免 curl|bash 时 read 吞掉脚本输入
+confirm_generation_jump() {
+  local old="$1" new="$2" og ng ans
+  [ -n "$old" ] || return 0
+  [ "$old" = "$new" ] && return 0
+  og=$(core_generation "$old"); ng=$(core_generation "$new")
+  [ -n "$og" ] && [ "$og" = "$ng" ] && return 0
+  progress_clear
+  warn "注意: 这是跨代升级（$old -> $new），线缆协议换代，两端必须一起升"
+  warn "升级后旧版 yamabiko 客户端将连不上本节点；请先把客户端升到 $new 同代版本"
+  warn "分享链接不变（密钥/端口/伪装都不变），客户端升完用原链接即可"
+  if [ -t 0 ]; then
+    printf '确认跨代升级吗 [y/N]: '
+    read -r ans || ans=""
+    case "$ans" in y|Y|yes|YES) return 0 ;; *) say "已取消，未动现有节点"; return 1 ;; esac
+  fi
+  warn "非终端运行，未做确认，继续升级"
+  return 0
 }
 
 # download_core TAG -> 把官方 tsubasa-tun 装到 $BIN（旧版备份 $BIN.bak），更新 CORE_VER
@@ -539,6 +579,10 @@ download_core() {
 
 # ---- 写配置并（重）启服务：安装与菜单修改共用 ----
 build_flags() {
+  # 不加 -cc：310 起 -cc 稀疏流量压断隧道的问题已修，但仍是 EXPERIMENTAL、
+  # 须两端一致，且 -multi 服务端不 pace 发给客户端的流量（官方 -h 明说），
+  # 本脚本默认 multi 开着，服务端加 -cc 基本是摆设。客户端想试在 yamabiko
+  # 配置里开 [cc] enabled 即可，不用动服务端
   local f="-mode server -listen :$PORT -tun-addr $TUN_ADDR -gateway"
   [ "$MULTI" = "on" ] && f="$f -multi"
   [ "$STREAMS" = "on" ] && f="$f -streams"
@@ -881,6 +925,11 @@ do_install() {
   progress "安装中: 查询官方最新版 ..."
   tag=$(latest_tag)
   [ -n "$tag" ] || die "查不到官方最新版（连不上 GitHub），稍后再试"
+  # 重装已有节点且官方已换代时先确认（新装 CORE_VER 为空直接放行）；
+  # QUIET 会吞 warn，确认期间临时关掉，取消则整单中止、不动现有节点
+  QUIET=0
+  confirm_generation_jump "$CORE_VER" "$tag" || die "已取消跨代升级"
+  QUIET=1
   download_core "$tag" || die "核心下载/校验失败，见上"
 
   apply_with_rollback || die "服务启动失败，见上日志"
@@ -997,6 +1046,7 @@ do_update_core() {
     read -r ans || ans=""
     case "$ans" in y|Y) ;; *) say "已取消"; return 0 ;; esac
   fi
+  confirm_generation_jump "$CORE_VER" "$tag" || return 0
   download_core "$tag" || return 1
   if apply_with_rollback; then
     # apply 里已重启过一次，但真机实测更新后客户端仍连不上、手动再重启才好：
@@ -1006,6 +1056,7 @@ do_update_core() {
     if svc_action restart && wait_service; then
       progress_clear
       ok "== 核心已更新到 $CORE_VER，服务已重启，运行正常"
+      warn "提醒: yamabiko 客户端须同代版本（$CORE_VER 一代）才能连，旧客户端连不上属正常；分享链接不用换"
     else
       progress_clear
       err "核心已更新到 $CORE_VER，但重启后服务异常，请手动重启或看日志: $(log_hint)"
@@ -1127,6 +1178,7 @@ do_install
 echo
 ok "节点已创建，分享链接:"
 print_link both
+warn "提醒: yamabiko 客户端须与核心同代（当前核心 ${CORE_VER:-未知}），跨代客户端连不上"
 }
 
 # 改一项配置：$1=说明，改完带回滚应用（不重下二进制）
@@ -1306,7 +1358,7 @@ done
 
 # ---- 入口 ----
 usage() {
-  sed -n '2,29p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
+  sed -n '2,37p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
 }
 
 main() {
