@@ -6,7 +6,7 @@
 #
 # 用法:
 #   curl -fsSL <本脚本 raw 地址> | sudo bash   # Debian/Ubuntu: 只装脚本 + yb 快捷命令，
-#                                              # 装完自动进菜单，在菜单 [1] 手动创建节点
+#                                              # 装完自动进菜单，在菜单 [1]-[1] 手动创建节点
 #   apk add --no-cache bash curl && curl -fsSL <本脚本 raw 地址> | bash
 #                                              # Alpine 同上（默认只有 ash，先装 bash）
 #   sudo yb                                    # 管理菜单（移动端单列排版）
@@ -16,7 +16,7 @@
 # 选项:
 #   --name NAME       节点名（分享链接 # 后面），默认沿用已装的或 hostname；
 #                     菜单创建时只问节点名（回车随机），其余全默认，
-#                     创建后在菜单 [3]/[4] 自行调整
+#                     创建后在菜单 [1]-[3]/[1]-[4] 自行调整；中继/落地在 [3]
 #   --port N          UDP 监听端口，默认随机高位端口（40000-59999）
 #   --hop A-B         端口跳跃范围，默认与端口同千位段的高位范围；--hop off 关闭
 #   --sni NAME        握手伪装域名高级覆盖（菜单不暴露）；不给则按出口地自动探测选定
@@ -37,7 +37,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.5.0"
+SCRIPT_VER="2.6.0"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -52,6 +52,14 @@ BIN="$ROOT_PREFIX/usr/local/bin/tsubasa-tun"
 NETSH="$ROOT_PREFIX/usr/local/bin/tsubasa-net.sh"
 YB_BIN="$ROOT_PREFIX/usr/local/bin/yb"
 SVC="tsubasa-tun"
+# 中继（middle）与节点状态文件分离：middle.env + tsubasa-middle 服务，
+# 与本机节点互不影响、互删不连带。一台机至多一条中继
+MIDDLE_ENV_FILE="$ENV_DIR/middle.env"
+MIDDLE_UNIT_SYSTEMD="$ROOT_PREFIX/etc/systemd/system/tsubasa-middle.service"
+MIDDLE_UNIT_OPENRC="$ROOT_PREFIX/etc/init.d/tsubasa-middle"
+MIDDLE_LOG_FILE="$ROOT_PREFIX/var/log/tsubasa-middle.log"
+BIN_MIDDLE="$ROOT_PREFIX/usr/local/bin/tsubasa-middle"
+MIDDLE_SVC="tsubasa-middle"
 INIT=""  # systemd | openrc，detect_init 填充
 # TUN 双地址（v4+v6）：官方核心 300.04 起支持内层 IPv6 路由，-gateway 对 v6
 # 网段自己做转发+masquerade（ip6tables/nft）；脚本只补 v6 端口跳跃 REDIRECT
@@ -63,6 +71,12 @@ TUN_ADDR="10.9.0.1/24,fd09::1/64"
 # ---- 全局状态（env 文件是唯一状态源，load_state 把它读进这些变量） ----
 NAME=""; PORT=""; HOP=""; SNI=""; LOOK=""; PASSWORD=""; WAN_IF=""
 FEC="on"; STREAMS="on"; MULTI="on"; CORE_VER=""
+# 落地（carry）：挂在本机节点上，状态进 tun.env，改配置重写时保留
+CARRY_PORT=""; CARRY_PASSWORD=""
+# 中继状态（middle.env，load_middle 填充）
+M_NAME=""; M_PORT=""; M_HOP=""; M_SNI=""; M_WAN_IF=""; M_FEC=""
+M_EXIT_NAME=""; M_EXIT_ADDR=""; M_EXIT_CARRY_PORT=""; M_EXIT_SNI=""
+M_EXIT_PASSWORD=""; M_CHAIN_PASSWORD=""; M_CORE_VER=""
 # V4_EGRESS_IF: main 表无 v4 默认、靠策略路由（如 WARP wg-quick 表 51820）出
 # v4 时的出口网卡；net.sh 把这条默认镜像进 main 表供核心 -gateway 找路由。
 # 原生双栈/内网 v4 有 main 默认时为空。env 里持久化，卸载时据此清镜像路由
@@ -144,33 +158,35 @@ unit_path() {
   if [ "$INIT" = "openrc" ]; then printf '%s' "$UNIT_OPENRC"; else printf '%s' "$UNIT_SYSTEMD"; fi
 }
 
-# svc_action start|stop|restart|status|enable|disable|daemon-reload
+# svc_action start|stop|restart|status|enable|disable|daemon-reload [服务名]
 svc_action() {
   detect_init >/dev/null 2>&1 || true
+  local svc="${2:-$SVC}"
   if [ "$INIT" = "openrc" ]; then
     case "$1" in
-      enable)  rc-update add "$SVC" default >/dev/null 2>&1 ;;
-      disable) rc-update del "$SVC" default >/dev/null 2>&1 ;;
+      enable)  rc-update add "$svc" default >/dev/null 2>&1 ;;
+      disable) rc-update del "$svc" default >/dev/null 2>&1 ;;
       daemon-reload) return 0 ;;
-      restart) rc-service "$SVC" restart 2>/dev/null || rc-service "$SVC" start ;;
-      *)       rc-service "$SVC" "$1" ;;
+      restart) rc-service "$svc" restart 2>/dev/null || rc-service "$svc" start ;;
+      *)       rc-service "$svc" "$1" ;;
     esac
   else
     case "$1" in
-      enable)  systemctl enable "$SVC.service" >/dev/null 2>&1 ;;
-      disable) systemctl disable "$SVC.service" >/dev/null 2>&1 ;;
+      enable)  systemctl enable "$svc.service" >/dev/null 2>&1 ;;
+      disable) systemctl disable "$svc.service" >/dev/null 2>&1 ;;
       daemon-reload) systemctl daemon-reload ;;
-      *)       systemctl "$1" "$SVC.service" ;;
+      *)       systemctl "$1" "$svc.service" ;;
     esac
   fi
 }
 
-svc_is_active() {
+svc_is_active() { # $1=服务名，默认节点服务
   detect_init >/dev/null 2>&1 || true
+  local svc="${1:-$SVC}"
   if [ "$INIT" = "openrc" ]; then
-    rc-service "$SVC" status >/dev/null 2>&1
+    rc-service "$svc" status >/dev/null 2>&1
   else
-    systemctl is-active --quiet "$SVC.service" 2>/dev/null
+    systemctl is-active --quiet "$svc.service" 2>/dev/null
   fi
 }
 
@@ -217,6 +233,11 @@ env_get() { # env_get KEY -> 值（无文件/无键时输出空）
   sed -n "s/^$1=//p" "$ENV_FILE" | head -n 1
 }
 
+env_get_file() { # env_get_file 文件 KEY -> 值
+  [ -f "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | head -n 1
+}
+
 load_state() {
   NAME=$(env_get YAMABIKO_NODE_NAME)
   PORT=$(env_get YAMABIKO_PORT)
@@ -230,12 +251,39 @@ load_state() {
   STREAMS=$(env_get YAMABIKO_STREAMS); [ -n "$STREAMS" ] || STREAMS="on"
   MULTI=$(env_get YAMABIKO_MULTI);     [ -n "$MULTI" ] || MULTI="on"
   CORE_VER=$(env_get YAMABIKO_CORE_VERSION)
+  CARRY_PORT=$(env_get YAMABIKO_CARRY_PORT)
+  CARRY_PASSWORD=$(env_get YAMABIKO_CARRY_PASSWORD)
+  # 存量迁移：旧版手动开的落地只在 TSUBASA_FLAGS 里有 -carry-listen、
+  # env 里有 TSUBASA_CARRY_PASSWORD，没有新字段。读到就收编进新字段，
+  # 下次 write_env 落盘后，任何菜单改配置都不会再把 carry 冲掉
+  if [ -z "$CARRY_PORT" ]; then
+    local old_flags
+    old_flags=$(env_get TSUBASA_FLAGS)
+    case " $old_flags " in
+      *" -carry-listen "*)
+        CARRY_PORT=$(printf '%s' "$old_flags" \
+          | sed -n 's/.*-carry-listen[[:space:]][^ ]*:\([0-9][0-9]*\).*/\1/p' | head -n 1)
+        [ -n "$CARRY_PASSWORD" ] || CARRY_PASSWORD=$(env_get TSUBASA_CARRY_PASSWORD)
+        ;;
+    esac
+  fi
   [ "$LOOK" = "off" ] && LOOK="obfs"
   return 0
 }
 
 is_installed() { [ -f "$ENV_FILE" ] && [ -x "$BIN" ]; }
 has_node() { [ -f "$ENV_FILE" ]; }
+has_middle() { [ -f "$MIDDLE_ENV_FILE" ]; }
+has_carry() { load_state; [ -n "$CARRY_PORT" ]; }
+
+# x86_64 无 AVX2（如 E5 v2）时 FEC 编码走 ssse3，单核弱机实测开 FEC
+# 多线程约 50M、单线程不到 100M，关掉反涨约 30M（2026-12-25 V4-Pre
+# 实测）。ARM 与有 AVX2 的机器返回 1（按有 AVX2 处理、不动默认）。
+# YB_TEST_CPUINFO 仅供本地干跑测试喂假 cpuinfo，正常使用不要设
+cpu_lacks_avx2() {
+  case "$(uname -m)" in x86_64|amd64) ;; *) return 1 ;; esac
+  ! grep -qw avx2 "${YB_TEST_CPUINFO:-/proc/cpuinfo}" 2>/dev/null
+}
 
 random_node_name() { # 如 yb-3f9a1c
   printf 'yb-%s' "$(od -An -tx1 -N3 /dev/urandom | tr -d ' \n')"
@@ -323,6 +371,11 @@ validate_state() {
   valid_sni "$SNI"         || { err "SNI 域名不对: $SNI"; return 1; }
   case "$LOOK" in quic|obfs) ;; *) err "伪装只能是 quic 或 obfs: $LOOK"; return 1 ;; esac
   valid_password "$PASSWORD" || { err "密钥不能为空、不能有空白或 @/?#"; return 1; }
+  if [ -n "$CARRY_PORT" ]; then
+    valid_port "$CARRY_PORT" || { err "落地端口不对（1-65535）: $CARRY_PORT"; return 1; }
+    [ "$CARRY_PORT" != "$PORT" ] || { err "落地端口不能和节点端口相同: $CARRY_PORT"; return 1; }
+    valid_password "$CARRY_PASSWORD" || { err "链密码不能为空、不能有空白或 @/?#"; return 1; }
+  fi
   [ -n "$WAN_IF" ]         || { err "找不到默认路由网卡，用 --wan-if 指定"; return 1; }
   check_v4_egress || return 1
   return 0
@@ -456,7 +509,7 @@ make_link() { # $1 = IP（v6 自动加方括号，节点名加 -V6 后缀区分�
 # 当前一台机只有一个节点，列表就一项；以后真做多节点时在这里逐个节点追加即可。
 print_link() { # $1 = 4|6|both，默认 4
   load_state; fill_defaults
-  [ -n "$(env_get TSUBASA_PASSWORD)" ] || die "还没有节点，先敲 yb 在菜单 [1] 创建"
+  [ -n "$(env_get TSUBASA_PASSWORD)" ] || die "还没有节点，先敲 yb 在菜单 [1]-[1] 创建"
   local fam="${1:-4}" ip4="" ip6=""
   printf '1. %s  UDP %s\n' "$NAME" "$PORT"
   # 最终口径：只有接口有公网 v4 才出 v4+v6 双链接；没有公网 v4
@@ -527,7 +580,9 @@ confirm_generation_jump() {
   return 0
 }
 
-# download_core TAG -> 把官方 tsubasa-tun 装到 $BIN（旧版备份 $BIN.bak），更新 CORE_VER
+# download_core TAG -> 把官方 tsubasa-tun 装到 $BIN、tsubasa-middle 装到
+# $BIN_MIDDLE（旧版各备份 .bak），更新 CORE_VER。middle 缺失只警告不中止
+# （节点照常用，中继创建时会再查）
 download_core() {
   local tag="$1" ver arch archive sums tmp base
   ver="${tag#v}"
@@ -572,6 +627,15 @@ download_core() {
   [ -f "$BIN" ] && cp -a "$BIN" "$BIN.bak"
   install -m 0755 "$src" "$BIN.new" && mv -f "$BIN.new" "$BIN" || {
     err "安装二进制失败"; rm -rf "$tmp"; return 1; }
+  local msrc
+  msrc=$(find "$tmp" -type f -name tsubasa-middle | head -n 1)
+  if [ -n "$msrc" ]; then
+    [ -f "$BIN_MIDDLE" ] && cp -a "$BIN_MIDDLE" "$BIN_MIDDLE.bak"
+    install -m 0755 "$msrc" "$BIN_MIDDLE.new" && mv -f "$BIN_MIDDLE.new" "$BIN_MIDDLE" || \
+      warn "tsubasa-middle 安装失败，中继功能暂不可用（节点不受影响）"
+  else
+    warn "官方压缩包里没找到 tsubasa-middle，中继功能暂不可用（节点不受影响）"
+  fi
   rm -rf "$tmp"
   CORE_VER="$tag"
   return 0
@@ -588,6 +652,9 @@ build_flags() {
   [ "$STREAMS" = "on" ] && f="$f -streams"
   [ "$FEC" = "on" ] && f="$f -fec"
   if [ "$LOOK" = "quic" ]; then f="$f -look quic -look-site $SNI:443"; else f="$f -obfs -obfs-prefix none"; fi
+  # 落地入口：中继机经 carry 口把链式会话送进来，链密码走
+  # TSUBASA_CARRY_PASSWORD 环境变量（write_env 同步写）
+  [ -n "$CARRY_PORT" ] && f="$f -carry-listen :$CARRY_PORT"
   printf '%s' "$f"
 }
 
@@ -595,7 +662,8 @@ write_env() {
   mkdir -p "$ENV_DIR"
   ( umask 077; cat > "$ENV_FILE" <<EOF
 TSUBASA_PASSWORD=$PASSWORD
-TSUBASA_FLAGS=$(build_flags)
+TSUBASA_CARRY_PASSWORD=$CARRY_PASSWORD
+TSUBASA_FLAGS="$(build_flags)"
 YAMABIKO_PORT=$PORT
 YAMABIKO_HOP=$HOP
 YAMABIKO_SNI=$SNI
@@ -607,6 +675,8 @@ YAMABIKO_FEC=$FEC
 YAMABIKO_STREAMS=$STREAMS
 YAMABIKO_MULTI=$MULTI
 YAMABIKO_CORE_VERSION=$CORE_VER
+YAMABIKO_CARRY_PORT=$CARRY_PORT
+YAMABIKO_CARRY_PASSWORD=$CARRY_PASSWORD
 EOF
   ) || return 1
   chmod 600 "$ENV_FILE"
@@ -761,6 +831,7 @@ ufw_allow() {
   say "== ufw 已启用，放行 UDP $PORT / $HOP"
   ufw allow "$PORT/udp" >/dev/null 2>&1 || true
   [ "$HOP" = "off" ] || ufw allow "${HOP/-/:}/udp" >/dev/null 2>&1 || true
+  [ -n "$CARRY_PORT" ] && ufw allow "$CARRY_PORT/udp" >/dev/null 2>&1 || true
 }
 
 wait_service() { # 等服务 active 且 tsub0 出现，最多约 15 秒
@@ -833,7 +904,7 @@ install_shortcut() {
 }
 
 # ---- 一键安装（curl | bash 无参数）：只装脚本 + yb 快捷命令，不自动创建节点，
-# 核心也等菜单 [1] 创建节点时再下。装完自动打开菜单 ----
+# 核心也等菜单 [1]-[1] 创建节点时再下。装完自动打开菜单 ----
 bootstrap_install() {
   QUIET=1
   progress "安装中: 检查系统 ..."
@@ -917,6 +988,12 @@ do_install() {
   [ -n "$keep_pw" ] && PASSWORD="$keep_pw"
   [ -n "$keep_wan" ] && WAN_IF="$keep_wan"
   [ "$LOOK" = "off" ] && LOOK="obfs"
+  # 新建节点且 CPU 无 AVX2：FEC 默认关（见 cpu_lacks_avx2），已装节点
+  # 重装沿用 env 开关、不替用户改；菜单 [1]-[4] 可随时开回
+  local fec_auto_off=""
+  if ! has_node && [ "$FEC" = "on" ] && cpu_lacks_avx2; then
+    FEC="off"; fec_auto_off=1
+  fi
   detect_sni
   fill_defaults
   validate_state || die "参数校验没过，见上"
@@ -936,6 +1013,10 @@ do_install() {
   install_shortcut
   progress_clear
   QUIET=0
+  if [ -n "$fec_auto_off" ]; then
+    warn "本机 CPU 无 AVX2，FEC 已默认关闭（弱机开 FEC 编码拖速度，实测关掉更快）"
+    warn "客户端 fec 也要关，两端一致；想开回在菜单 [1]-[4] 功能开关里改"
+  fi
 }
 
 # 服务运行时长（拿不到就输出空，概览里省略该行）
@@ -954,8 +1035,19 @@ svc_uptime() {
 # 运行状态概览：只提炼主要信息，不刷 systemctl status 全量输出
 do_status() {
   as_root
+  if ! has_node && ! has_middle; then
+    printf ' 节点: %s●%s 未创建（选 [1]-[1] 创建节点）\n' "$C_ERR" "$C_RST"
+    return 0
+  fi
   if ! has_node; then
-    printf ' 节点: %s●%s 未创建（选 [1] 创建节点）\n' "$C_ERR" "$C_RST"
+    load_middle
+    local mstate
+    if svc_is_active "$MIDDLE_SVC"; then mstate="${C_OK}●${C_RST} 运行中"; else mstate="${C_ERR}○${C_RST} 已停止"; fi
+    printf ' 中继: %s %s\n' "$mstate" "${M_NAME:-（手动配置）}"
+    printf ' 监听: UDP %s\n' "${M_PORT:-?}"
+    printf ' 出口: %s:%s\n' "${M_EXIT_ADDR:-?}" "${M_EXIT_CARRY_PORT:-?}"
+    printf ' 核心: %s\n' "${M_CORE_VER:-未知}"
+    print_middle_link || true
     return 0
   fi
   load_state; fill_defaults
@@ -980,6 +1072,13 @@ do_status() {
   printf ' 跳跃: %s\n' "${HOP:-off}"
   printf ' tsub0: %s\n' "${addr:-无}"
   printf ' 核心: %s\n' "${CORE_VER:-未知}"
+  [ -n "$CARRY_PORT" ] && printf ' 落地: %s●%s 已开启（carry UDP %s）\n' "$C_OK" "$C_RST" "$CARRY_PORT"
+  if has_middle; then
+    load_middle
+    local mstate2
+    if svc_is_active "$MIDDLE_SVC"; then mstate2="${C_OK}●${C_RST} 运行中"; else mstate2="${C_ERR}○${C_RST} 已停止"; fi
+    printf ' 中继: %s %s -> %s\n' "$mstate2" "${M_NAME:-（手动配置）}" "${M_EXIT_NAME:-$M_EXIT_ADDR}"
+  fi
   say " 最近日志:"
   show_logs_tail 5
   print_link both
@@ -991,11 +1090,13 @@ do_uninstall() { # $1=confirm 时先二次确认（菜单用）；CLI 直接卸�
   as_root
   if [ "${1:-}" = "confirm" ]; then
     local ans
-    printf '确定卸载 tsubasa 节点吗？配置、密钥、快捷命令 yb 都会删掉 [y/N]: '
+    printf '确定卸载吗？节点、中继、落地配置、密钥、快捷命令 yb 都会删掉 [y/N]: '
     read -r ans || ans=""
     case "$ans" in y|Y|yes|YES) ;; *) say "已取消"; return 0 ;; esac
   fi
   load_state
+  local carry_port="$CARRY_PORT"
+  remove_middle
   svc_action stop 2>/dev/null || true
   svc_action disable 2>/dev/null || true
   if [ -n "$PORT" ] && [ -n "$WAN_IF" ] && [ -n "$HOP" ] && [ "$HOP" != "off" ]; then
@@ -1024,8 +1125,9 @@ do_uninstall() { # $1=confirm 时先二次确认（菜单用）；CLI 直接卸�
     if [ -n "$HOP" ] && [ "$HOP" != "off" ]; then
       ufw delete allow "${HOP/-/:}/udp" >/dev/null 2>&1 || true
     fi
+    [ -n "$carry_port" ] && ufw delete allow "$carry_port/udp" >/dev/null 2>&1 || true
   fi
-  rm -f "$(unit_path)" "$NETSH" "$BIN" "$BIN.bak" "$YB_BIN" "$LOG_FILE"
+  rm -f "$(unit_path)" "$NETSH" "$BIN" "$BIN.bak" "$BIN_MIDDLE" "$BIN_MIDDLE.bak" "$YB_BIN" "$LOG_FILE"
   rm -rf "$ENV_DIR"
   svc_action daemon-reload 2>/dev/null || true
   ok "== 已卸载 tsubasa-tun（含防火墙放行与快捷命令 yb）"
@@ -1034,8 +1136,14 @@ do_uninstall() { # $1=confirm 时先二次确认（菜单用）；CLI 直接卸�
 # ---- 更新核心 / 更新脚本 ----
 do_update_core() {
   as_root
-  is_installed || { warn "还没创建节点，先选 [1] 创建节点"; return 1; }
+  if ! is_installed && ! has_middle; then
+    warn "还没创建节点，先选 [1]-[1] 创建节点"
+    return 1
+  fi
   load_state
+  if ! has_node && has_middle; then
+    load_middle; CORE_VER="$M_CORE_VER"
+  fi
   local tag
   tag=$(latest_tag)
   [ -n "$tag" ] || { err "查不到官方最新版（连不上 GitHub）"; return 1; }
@@ -1048,30 +1156,51 @@ do_update_core() {
   fi
   confirm_generation_jump "$CORE_VER" "$tag" || return 0
   download_core "$tag" || return 1
-  if apply_with_rollback; then
-    # apply 里已重启过一次，但真机实测更新后客户端仍连不上、手动再重启才好：
-    # 核心替换完成后明确再重启一次并验证，确保新二进制干净接管监听与会话。
-    # （节点未创建时上面 is_installed 已拦下，不会走到这里；OpenRC 走 svc_action 同理。）
-    progress "更新中: 重启服务 ..."
-    if svc_action restart && wait_service; then
+  # 双二进制已一起换；节点与中继服务一起重启验证，任一失败双回滚
+  local node_ok=1 middle_ok=1
+  if has_node; then
+    load_state; fill_defaults
+    CORE_VER="$tag"
+    if apply_with_rollback; then
+      # apply 里已重启过一次，但真机实测更新后客户端仍连不上、手动再重启
+      # 才好：明确再重启一次并验证，确保新二进制干净接管监听与会话
+      progress "更新中: 重启服务 ..."
+      svc_action restart && wait_service || node_ok=""
       progress_clear
-      ok "== 核心已更新到 $CORE_VER，服务已重启，运行正常"
-      warn "提醒: yamabiko 客户端须同代版本（$CORE_VER 一代）才能连，旧客户端连不上属正常；分享链接不用换"
     else
-      progress_clear
-      err "核心已更新到 $CORE_VER，但重启后服务异常，请手动重启或看日志: $(log_hint)"
-      show_logs_tail >&2
-      return 1
+      node_ok=""
     fi
-  else
-    warn "新核心没跑起来，尝试回滚旧二进制..."
-    if [ -f "$BIN.bak" ]; then
-      cp -a "$BIN.bak" "$BIN"
-      svc_action restart 2>/dev/null || true
-      wait_service && warn "已回滚旧核心" || err "回滚后服务仍异常，请看日志"
-    fi
-    return 1
   fi
+  if [ -n "$node_ok" ] && has_middle; then
+    load_middle
+    if [ -z "$M_ADOPTED" ]; then
+      M_CORE_VER="$tag"
+      write_middle_env || middle_ok=""
+    fi
+    if [ -n "$middle_ok" ]; then
+      progress "更新中: 重启中继服务 ..."
+      svc_action restart "$MIDDLE_SVC" && wait_middle || middle_ok=""
+      progress_clear
+    fi
+  fi
+  if [ -n "$node_ok" ] && [ -n "$middle_ok" ]; then
+    ok "== 核心已更新到 $tag，服务已重启，运行正常"
+    warn "提醒: yamabiko 客户端须同代版本（$tag 一代）才能连，旧客户端连不上属正常；分享链接不用换"
+    return 0
+  fi
+  warn "新核心没跑起来，尝试回滚旧二进制..."
+  [ -f "$BIN.bak" ] && cp -a "$BIN.bak" "$BIN"
+  [ -f "$BIN_MIDDLE.bak" ] && cp -a "$BIN_MIDDLE.bak" "$BIN_MIDDLE"
+  if has_node; then
+    svc_action restart 2>/dev/null || true
+    wait_service && warn "节点已回滚旧核心" || err "节点回滚后服务仍异常，请看日志"
+  fi
+  if has_middle; then
+    load_middle
+    svc_action restart "$MIDDLE_SVC" 2>/dev/null || true
+    wait_middle && warn "中继已回滚旧核心" || err "中继回滚后服务仍异常，请看日志"
+  fi
+  return 1
 }
 
 do_update_script() {
@@ -1101,6 +1230,605 @@ do_update_script() {
   exit 0
 }
 
+# ---- 中继 / 落地 ----
+# 落地机在本机节点上开 carry 入口，输出对接码；中转机粘对接码创建
+# tsubasa-middle，生成带 via= 的链式链接。共存口径：一台机 1 个节点 +
+# 可选落地（挂同一节点）+ 可选 1 条中继，端口段互斥、状态文件分离。
+
+udp_listening_ports() {
+  command -v ss >/dev/null 2>&1 || return 0
+  ss -uln 2>/dev/null | awk '{for (i = 1; i <= NF; i++) {
+    n = split($i, a, ":"); p = a[n]
+    if (n > 1 && p ~ /^[0-9]+$/) print p } }' | sort -un
+}
+
+port_listening() { udp_listening_ports | grep -qx "$1"; }
+
+ranges_overlap() { # a b c d
+  [ "$1" -le "$4" ] && [ "$3" -le "$2" ]
+}
+
+random_hex() { # $1=字节数
+  od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'
+}
+
+# 落地 carry 端口：随机高位，避开节点端口/跳跃段、中继段、已监听 UDP
+alloc_carry_port() {
+  load_state
+  local tries=0 p ha hb
+  ha="${HOP%%-*}"; hb="${HOP##*-}"
+  while [ "$tries" -lt 80 ]; do
+    tries=$((tries + 1))
+    p=$((40000 + $(od -An -tu2 -N2 /dev/urandom | tr -d ' \n') % 20000))
+    [ "$p" = "$PORT" ] && continue
+    if [ "$HOP" != "off" ] && [ -n "$ha" ] && [ "$p" -ge "$ha" ] && [ "$p" -le "$hb" ]; then continue; fi
+    if has_middle; then
+      load_middle
+      if [ -n "$M_HOP" ]; then
+        local ma="${M_HOP%%-*}" mb="${M_HOP##*-}"
+        [ "$p" -ge "$ma" ] && [ "$p" -le "$mb" ] && continue
+      fi
+      [ "$p" = "$M_PORT" ] && continue
+    fi
+    port_listening "$p" && continue
+    printf '%s' "$p"; return 0
+  done
+  return 1
+}
+
+# 中继端口段：随机千位段作 hop、段内随机主端口，查与节点跳跃段、
+# 节点/落地端口、段内已监听 UDP 不冲突。成功填 M_PORT/M_HOP
+alloc_middle_segment() {
+  load_state
+  local tries=0 seg base p ha hb lp bad
+  ha="${HOP%%-*}"; hb="${HOP##*-}"
+  while [ "$tries" -lt 60 ]; do
+    tries=$((tries + 1))
+    seg=$((40 + $(od -An -tu1 -N1 /dev/urandom | tr -d ' \n') % 20))
+    base=$((seg * 1000))
+    if [ "$HOP" != "off" ] && [ -n "$ha" ] && ranges_overlap "$base" "$((base + 999))" "$ha" "$hb"; then continue; fi
+    [ -n "$PORT" ] && [ "$PORT" -ge "$base" ] && [ "$PORT" -le "$((base + 999))" ] && continue
+    [ -n "$CARRY_PORT" ] && [ "$CARRY_PORT" -ge "$base" ] && [ "$CARRY_PORT" -le "$((base + 999))" ] && continue
+    bad=""
+    for lp in $(udp_listening_ports); do
+      if [ "$lp" -ge "$base" ] && [ "$lp" -le "$((base + 999))" ]; then bad=1; break; fi
+    done
+    [ -n "$bad" ] && continue
+    p=$((base + $(od -An -tu2 -N2 /dev/urandom | tr -d ' \n') % 1000))
+    M_PORT="$p"; M_HOP="$base-$((base + 999))"
+    return 0
+  done
+  return 1
+}
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+json_get_str() { # $1=JSON $2=键
+  printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
+    | head -n 1 | sed 's/\\"/"/g; s/\\\\/\\/g'
+}
+
+json_get_num() { # $1=JSON $2=键
+  printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p" | head -n 1
+}
+
+b64url_encode() {
+  printf '%s' "$1" | base64 | tr -d '\n' | tr '+/' '-_' | tr -d '='
+}
+
+b64url_decode() {
+  local s
+  s=$(printf '%s' "$1" | tr '_-' '/+')
+  case $((${#s} % 4)) in
+    2) s="$s==" ;;
+    3) s="$s=" ;;
+    1) return 1 ;;
+  esac
+  printf '%s' "$s" | base64 -d 2>/dev/null
+}
+
+# 落地机对外地址：接口公网 v4 优先，否则公网 v6（与链接口径一致）
+landing_addr() {
+  load_state; fill_defaults
+  local ip
+  ip=$(inbound_public_v4)
+  [ -n "$ip" ] || ip=$(public_ip 6)
+  printf '%s' "$ip"
+}
+
+# 对接码：YB1. + base64url(JSON)，不加密单行。含节点密码+链密码，
+# 按分享链接同等保密。字段：落地名/地址/carry端口/链密码/节点密码/SNI
+make_pairing_code() {
+  load_state
+  [ -n "$CARRY_PORT" ] || return 1
+  local addr
+  addr=$(landing_addr)
+  [ -n "$addr" ] || return 1
+  local json
+  json=$(printf '{"v":1,"name":"%s","addr":"%s","carry_port":%s,"chain_pw":"%s","node_pw":"%s","sni":"%s"}' \
+    "$(json_escape "$NAME")" "$(json_escape "$addr")" "$CARRY_PORT" \
+    "$(json_escape "$CARRY_PASSWORD")" "$(json_escape "$PASSWORD")" \
+    "$(json_escape "$SNI")")
+  printf 'YB1.%s' "$(b64url_encode "$json")"
+}
+
+print_pairing_code() {
+  local code
+  code=$(make_pairing_code) || {
+    err "对接码生成不了：没探到公网 IPv4/IPv6，或落地未开启"
+    return 1
+  }
+  say "对接码（粘到中转机 [3]-[1]-[1] 创建中继；含双密码，别外传）:"
+  printf '%s\n' "$code"
+}
+
+# 解析对接码进 P_* 全局；手动输入也填同一组变量
+P_NAME=""; P_ADDR=""; P_CARRY_PORT=""; P_CHAIN_PW=""; P_NODE_PW=""; P_SNI=""
+parse_pairing_code() { # $1=对接码
+  local json
+  case "$1" in YB1.*) ;; *) return 1 ;; esac
+  json=$(b64url_decode "${1#YB1.}") || return 1
+  [ -n "$json" ] || return 1
+  P_NAME=$(json_get_str "$json" name)
+  P_ADDR=$(json_get_str "$json" addr)
+  P_CARRY_PORT=$(json_get_num "$json" carry_port)
+  P_CHAIN_PW=$(json_get_str "$json" chain_pw)
+  P_NODE_PW=$(json_get_str "$json" node_pw)
+  P_SNI=$(json_get_str "$json" sni)
+  [ -n "$P_ADDR" ] && valid_port "$P_CARRY_PORT" \
+    && valid_password "$P_CHAIN_PW" && valid_password "$P_NODE_PW"
+}
+
+# ---- 落地机 ----
+do_landing_enable() { # 开启或查看对接码
+  require_installed || return 1
+  load_state; fill_defaults
+  if [ -n "$CARRY_PORT" ]; then
+    say "落地已开启（carry UDP $CARRY_PORT）"
+    print_pairing_code
+    return $?
+  fi
+  if [ "$LOOK" != "quic" ]; then
+    warn "落地模式要求节点伪装为 quic（当前 $LOOK），先在 [1]-[3] 切回 quic"
+    return 1
+  fi
+  local ans
+  printf '开启落地模式吗（给本机节点加 carry 入口，不影响直连）[y/N]: '
+  read -r ans || ans=""
+  case "$ans" in y|Y|yes|YES) ;; *) say "已取消"; return 0 ;; esac
+  local new_port
+  new_port=$(alloc_carry_port) || { err "分配不到空闲落地端口"; return 1; }
+  load_state; fill_defaults
+  CARRY_PORT="$new_port"
+  CARRY_PASSWORD=$(random_hex 12)
+  if apply_with_rollback; then
+    ok "== 落地已开启（carry UDP $CARRY_PORT）"
+    print_pairing_code
+  else
+    err "== 落地开启失败，已还原旧配置"
+    return 1
+  fi
+}
+
+do_landing_reset_pw() {
+  require_installed || return 1
+  load_state; fill_defaults
+  [ -n "$CARRY_PORT" ] || { warn "落地未开启，先选 [3]-[2]-[1] 开启"; return 1; }
+  local ans
+  warn "重置链密码后，已有链式链接立即失效，中转机要重新创建中继"
+  printf '确认重置吗 [y/N]: '
+  read -r ans || ans=""
+  case "$ans" in y|Y|yes|YES) ;; *) say "已取消"; return 0 ;; esac
+  CARRY_PASSWORD=$(random_hex 12)
+  if apply_with_rollback; then
+    ok "== 链密码已重置"
+    print_pairing_code
+  else
+    err "== 重置失败，已还原旧配置"
+    return 1
+  fi
+}
+
+do_landing_disable() {
+  require_installed || return 1
+  load_state; fill_defaults
+  [ -n "$CARRY_PORT" ] || { warn "落地未开启"; return 1; }
+  local ans old_port="$CARRY_PORT"
+  warn "关闭落地后，已有链式链接立即失效（直连节点不受影响）"
+  printf '确认关闭吗 [y/N]: '
+  read -r ans || ans=""
+  case "$ans" in y|Y|yes|YES) ;; *) say "已取消"; return 0 ;; esac
+  CARRY_PORT=""; CARRY_PASSWORD=""
+  if apply_with_rollback; then
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+      ufw delete allow "$old_port/udp" >/dev/null 2>&1 || true
+    fi
+    ok "== 落地已关闭"
+  else
+    err "== 关闭失败，已还原旧配置"
+    return 1
+  fi
+}
+
+# ---- 中转机 ----
+M_ADOPTED=""
+load_middle() {
+  M_NAME=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_NAME)
+  M_PORT=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_PORT)
+  M_HOP=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_HOP)
+  M_SNI=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_SNI)
+  M_WAN_IF=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_WAN_IF)
+  M_FEC=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_FEC)
+  M_EXIT_NAME=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_EXIT_NAME)
+  M_EXIT_ADDR=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_EXIT_ADDR)
+  M_EXIT_CARRY_PORT=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_EXIT_CARRY_PORT)
+  M_EXIT_SNI=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_EXIT_SNI)
+  M_EXIT_PASSWORD=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_EXIT_PASSWORD)
+  M_CHAIN_PASSWORD=$(env_get_file "$MIDDLE_ENV_FILE" TSUBASA_PASSWORD)
+  M_CORE_VER=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_CORE_VERSION)
+  M_ADOPTED=""
+  if has_middle && [ -z "$M_PORT" ]; then
+    # 手动搭的旧中继（只有 TSUBASA_PASSWORD/FLAGS）：解析 flags 收编，
+    # hop 段/出口密码不在 env 里，链式链接无法重生成，删除重建即可
+    M_ADOPTED=1
+    local flags
+    flags=$(env_get_file "$MIDDLE_ENV_FILE" TSUBASA_FLAGS)
+    M_PORT=$(printf '%s' "$flags" | sed -n 's/.*-listen[[:space:]][^ ]*:\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    local nxt
+    nxt=$(printf '%s' "$flags" | sed -n 's/.*-next[[:space:]]\([^ ]*\).*/\1/p' | head -n 1)
+    M_EXIT_CARRY_PORT="${nxt##*:}"
+    M_EXIT_ADDR="${nxt%:*}"
+    M_EXIT_ADDR=$(printf '%s' "$M_EXIT_ADDR" | tr -d '[]')
+    M_SNI=$(printf '%s' "$flags" | sed -n 's/.*-look-site[[:space:]]\([^ :]*\).*/\1/p' | head -n 1)
+    M_EXIT_SNI=$(printf '%s' "$flags" | sed -n 's/.*-look-name[[:space:]]\([^ ]*\).*/\1/p' | head -n 1)
+    case " $flags " in *" -fec "*) M_FEC="on" ;; *) M_FEC="off" ;; esac
+  fi
+  return 0
+}
+
+middle_unit_path() {
+  detect_init >/dev/null 2>&1 || true
+  if [ "$INIT" = "openrc" ]; then printf '%s' "$MIDDLE_UNIT_OPENRC"; else printf '%s' "$MIDDLE_UNIT_SYSTEMD"; fi
+}
+
+middle_next_addr() { # 出口地址:carry端口，v6 加方括号
+  case "$M_EXIT_ADDR" in
+    *:*) printf '[%s]:%s' "$M_EXIT_ADDR" "$M_EXIT_CARRY_PORT" ;;
+    *)   printf '%s:%s' "$M_EXIT_ADDR" "$M_EXIT_CARRY_PORT" ;;
+  esac
+}
+
+middle_flags() {
+  local f="-listen :$M_PORT -next $(middle_next_addr) -paths 4"
+  [ "$M_FEC" = "on" ] && f="$f -fec"
+  f="$f -look quic -look-site $M_SNI:443"
+  [ -n "$M_EXIT_SNI" ] && f="$f -look-name $M_EXIT_SNI"
+  printf '%s' "$f"
+}
+
+write_middle_env() {
+  mkdir -p "$ENV_DIR"
+  ( umask 077; cat > "$MIDDLE_ENV_FILE" <<EOF
+TSUBASA_PASSWORD=$M_CHAIN_PASSWORD
+TSUBASA_FLAGS="$(middle_flags)"
+YAMABIKO_MIDDLE_NAME=$M_NAME
+YAMABIKO_MIDDLE_PORT=$M_PORT
+YAMABIKO_MIDDLE_HOP=$M_HOP
+YAMABIKO_MIDDLE_SNI=$M_SNI
+YAMABIKO_MIDDLE_WAN_IF=$M_WAN_IF
+YAMABIKO_MIDDLE_FEC=$M_FEC
+YAMABIKO_EXIT_NAME=$M_EXIT_NAME
+YAMABIKO_EXIT_ADDR=$M_EXIT_ADDR
+YAMABIKO_EXIT_CARRY_PORT=$M_EXIT_CARRY_PORT
+YAMABIKO_EXIT_SNI=$M_EXIT_SNI
+YAMABIKO_EXIT_PASSWORD=$M_EXIT_PASSWORD
+YAMABIKO_CORE_VERSION=$M_CORE_VER
+EOF
+  ) || return 1
+  chmod 600 "$MIDDLE_ENV_FILE"
+}
+
+write_middle_unit() {
+  detect_init >/dev/null 2>&1 || true
+  local unit hop_colon="${M_HOP/-/:}"
+  unit=$(middle_unit_path)
+  mkdir -p "$(dirname "$unit")"
+  if [ "$INIT" = "openrc" ]; then
+    mkdir -p "$(dirname "$MIDDLE_LOG_FILE")"
+    cat > "$unit" <<EOF || return 1
+#!/sbin/openrc-run
+# tsubasa middle relay ($M_NAME) — 由 yamabiko-node-install.sh 生成
+description="tsubasa middle relay ($M_NAME)"
+supervisor="supervise-daemon"
+respawn_delay=5
+output_log="$MIDDLE_LOG_FILE"
+error_log="$MIDDLE_LOG_FILE"
+command="/bin/sh"
+command_args="-c 'set -a; . $MIDDLE_ENV_FILE; exec $BIN_MIDDLE \\\$TSUBASA_FLAGS'"
+
+depend() {
+	need net
+	after firewall
+}
+
+start_pre() {
+	iptables -t nat -C PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT 2>/dev/null || iptables -t nat -A PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT
+	if command -v ip6tables >/dev/null 2>&1; then
+		ip6tables -t nat -C PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT 2>/dev/null || ip6tables -t nat -A PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT 2>/dev/null || true
+	fi
+}
+
+stop_post() {
+	iptables -t nat -D PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT 2>/dev/null || true
+	if command -v ip6tables >/dev/null 2>&1; then
+		ip6tables -t nat -D PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT 2>/dev/null || true
+	fi
+}
+EOF
+    chmod 755 "$unit"
+    return 0
+  fi
+  cat > "$unit" <<EOF || return 1
+[Unit]
+Description=tsubasa middle relay ($M_NAME)
+Documentation=https://github.com/AFK-in-RL/tsubasa
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+EnvironmentFile=$MIDDLE_ENV_FILE
+ExecStartPre=+/bin/sh -c 'iptables -t nat -C PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT 2>/dev/null || iptables -t nat -A PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT'
+ExecStartPre=+/bin/sh -c 'command -v ip6tables >/dev/null 2>&1 && { ip6tables -t nat -C PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT 2>/dev/null || ip6tables -t nat -A PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT 2>/dev/null; } || true'
+ExecStart=$BIN_MIDDLE \$TSUBASA_FLAGS
+ExecStopPost=+/bin/sh -c 'iptables -t nat -D PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT 2>/dev/null || true'
+ExecStopPost=+/bin/sh -c 'command -v ip6tables >/dev/null 2>&1 && ip6tables -t nat -D PREROUTING -i $M_WAN_IF -p udp -m multiport --dports $hop_colon -j REDIRECT --to-ports $M_PORT 2>/dev/null || true'
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=20s
+LimitNOFILE=1048576
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+wait_middle() {
+  local i
+  for i in $(seq 1 30); do
+    if svc_is_active "$MIDDLE_SVC"; then
+      # ss 不可用时只看服务状态
+      command -v ss >/dev/null 2>&1 || return 0
+      port_listening "$M_PORT" && return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+middle_logs_tail() {
+  detect_init >/dev/null 2>&1 || true
+  if [ "$INIT" = "openrc" ]; then
+    [ -f "$MIDDLE_LOG_FILE" ] && tail -n 20 "$MIDDLE_LOG_FILE" || true
+  else
+    journalctl -u "$MIDDLE_SVC.service" -n 20 --no-pager 2>/dev/null || true
+  fi
+}
+
+apply_middle() {
+  write_middle_env && write_middle_unit || return 1
+  svc_action daemon-reload "$MIDDLE_SVC" || return 1
+  svc_action enable "$MIDDLE_SVC" || true
+  progress "安装中: 启动中继服务 ..."
+  svc_action restart "$MIDDLE_SVC" || return 1
+  if ! wait_middle; then
+    err "中继服务没起来，最近日志:"
+    middle_logs_tail >&2
+    return 1
+  fi
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow "$M_PORT/udp" >/dev/null 2>&1 || true
+    ufw allow "${M_HOP/-/:}/udp" >/dev/null 2>&1 || true
+  fi
+  progress_clear
+  return 0
+}
+
+make_middle_link() { # $1=中继机公网IP，v6 加方括号加 -V6 后缀
+  local ip="$1" host frag="$M_NAME"
+  case "$ip" in *:*) host="[$ip]"; frag="$M_NAME-V6" ;; *) host="$ip" ;; esac
+  printf 'tsubasa://%s@%s:%s?look=quic&sni=%s&hop=%s&via=%s#%s\n' \
+    "$M_EXIT_PASSWORD" "$host" "$M_PORT" "$M_SNI" "$M_HOP" "$M_CHAIN_PASSWORD" "$frag"
+}
+
+print_middle_link() {
+  has_middle || { warn "还没有中继，先选 [3]-[1]-[1] 创建"; return 1; }
+  load_middle
+  if [ -n "$M_ADOPTED" ] || [ -z "$M_EXIT_PASSWORD" ]; then
+    warn "这条中继是手动搭的旧配置，env 里没有出口密码，链式链接重生成不了"
+    warn "删除后用对接码重新创建即可"
+    return 1
+  fi
+  load_state
+  [ -n "$WAN_IF" ] || WAN_IF="$M_WAN_IF"
+  printf '1. %s  UDP %s\n' "$M_NAME" "$M_PORT"
+  local ip4 ip6
+  ip4=$(inbound_public_v4)
+  ip6=$(public_ip 6)
+  [ -n "$ip4" ] && printf '   IPv4: %s\n' "$(make_middle_link "$ip4")"
+  [ -n "$ip6" ] && printf '   IPv6: %s\n' "$(make_middle_link "$ip6")"
+  if [ -z "$ip4" ] && [ -z "$ip6" ]; then
+    warn "   （没探到公网 IPv4/IPv6，链接生成不了，检查网卡地址）"
+    return 1
+  fi
+  return 0
+}
+
+# 删中继配置与服务；$1=keep-binary 时保留二进制（覆盖重建用）
+remove_middle() {
+  has_middle || return 0
+  load_middle
+  svc_action stop "$MIDDLE_SVC" 2>/dev/null || true
+  svc_action disable "$MIDDLE_SVC" 2>/dev/null || true
+  if [ -n "$M_PORT" ] && [ -n "$M_HOP" ] && [ -n "$M_WAN_IF" ]; then
+    iptables -t nat -D PREROUTING -i "$M_WAN_IF" -p udp -m multiport \
+      --dports "${M_HOP/-/:}" -j REDIRECT --to-ports "$M_PORT" 2>/dev/null || true
+    if command -v ip6tables >/dev/null 2>&1; then
+      ip6tables -t nat -D PREROUTING -i "$M_WAN_IF" -p udp -m multiport \
+        --dports "${M_HOP/-/:}" -j REDIRECT --to-ports "$M_PORT" 2>/dev/null || true
+    fi
+  fi
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    [ -n "$M_PORT" ] && ufw delete allow "$M_PORT/udp" >/dev/null 2>&1 || true
+    [ -n "$M_HOP" ] && ufw delete allow "${M_HOP/-/:}/udp" >/dev/null 2>&1 || true
+  fi
+  rm -f "$(middle_unit_path)" "$MIDDLE_ENV_FILE" "$MIDDLE_LOG_FILE"
+  [ "${1:-}" = "keep-binary" ] || rm -f "$BIN_MIDDLE" "$BIN_MIDDLE.bak"
+  svc_action daemon-reload "$MIDDLE_SVC" 2>/dev/null || true
+  return 0
+}
+
+do_middle_delete() {
+  has_middle || { warn "还没有中继"; return 1; }
+  load_middle
+  local ans
+  warn "删除中继后链式链接立即失效（本机节点/落地不受影响）"
+  printf '确认删除中继 %s 吗 [y/N]: ' "${M_NAME:-（手动配置）}"
+  read -r ans || ans=""
+  case "$ans" in y|Y|yes|YES) ;; *) say "已取消"; return 0 ;; esac
+  remove_middle
+  ok "== 中继已删除"
+}
+
+do_middle_create() {
+  as_root
+  require_init
+  ensure_deps || { err "依赖安装失败"; return 1; }
+  if has_middle; then
+    load_middle
+    local ans
+    warn "已有中继 ${M_NAME:-（手动配置）}，一台机只能一条，创建会覆盖旧的"
+    printf '覆盖重建吗 [y/N]: '
+    read -r ans || ans=""
+    case "$ans" in y|Y|yes|YES) ;; *) say "已取消"; return 0 ;; esac
+  fi
+  # 对接码或手动输入
+  local code=""
+  say "粘贴落地机对接码（回车手动输入）:"
+  read -r code || code=""
+  if [ -n "$code" ]; then
+    parse_pairing_code "$code" || { err "对接码解析失败，检查是否完整粘贴"; return 1; }
+  else
+    P_NAME=""; P_ADDR=""; P_CARRY_PORT=""; P_CHAIN_PW=""; P_NODE_PW=""; P_SNI=""
+    ask "落地节点名" ""; P_NAME="$REPLY_VAL"
+    ask "落地地址" ""; P_ADDR="$REPLY_VAL"
+    ask "落地 carry 端口" ""; P_CARRY_PORT="$REPLY_VAL"
+    ask "链密码" ""; P_CHAIN_PW="$REPLY_VAL"
+    ask "落地节点密码" ""; P_NODE_PW="$REPLY_VAL"
+    ask "落地 SNI" "www.cloudflare.com"; P_SNI="$REPLY_VAL"
+    P_ADDR=$(printf '%s' "$P_ADDR" | tr -d '[]')
+    if [ -z "$P_ADDR" ] || ! valid_port "$P_CARRY_PORT" \
+       || ! valid_password "$P_CHAIN_PW" || ! valid_password "$P_NODE_PW"; then
+      err "手动输入不完整或格式不对"
+      return 1
+    fi
+  fi
+  [ -n "$P_NAME" ] || P_NAME="exit"
+  valid_name "$P_NAME" || { err "落地节点名不对（不能有空白或 #）: $P_NAME"; return 1; }
+  case "$P_ADDR" in ''|*[!A-Za-z0-9.:-]*) err "落地地址不对: $P_ADDR"; return 1 ;; esac
+  [ -n "$P_SNI" ] || P_SNI="www.cloudflare.com"
+  valid_sni "$P_SNI" || { err "落地 SNI 不对: $P_SNI"; return 1; }
+  # 中继名
+  load_state
+  local local_name="${NAME:-$(hostname -s 2>/dev/null || hostname)}"
+  local def_name="$P_NAME-via-$local_name" nm=""
+  printf '中继名 [%s]（回车默认）: ' "$def_name"
+  read -r nm || nm=""
+  M_NAME="${nm:-$def_name}"
+  valid_name "$M_NAME" || { err "中继名不对（不能为空、不能有空白或 #）: $M_NAME"; return 1; }
+  # 二进制：本机有节点却缺 middle 说明核心是旧版装的，先更新核心
+  # （双二进制一起换）；纯中转机没节点，直接下官方最新版
+  if [ ! -x "$BIN_MIDDLE" ]; then
+    if has_node; then
+      warn "还没装 tsubasa-middle，先在 [4]-[1] 更新核心（双二进制一起装）再创建中继"
+      return 1
+    fi
+    local tag
+    tag=$(latest_tag)
+    [ -n "$tag" ] || { err "查不到官方最新版（连不上 GitHub）"; return 1; }
+    download_core "$tag" || return 1
+    [ -x "$BIN_MIDDLE" ] || { err "官方包里没有 tsubasa-middle，中继创建不了"; return 1; }
+    M_CORE_VER="$CORE_VER"
+  else
+    load_state; M_CORE_VER="$CORE_VER"
+    [ -n "$M_CORE_VER" ] || M_CORE_VER=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_CORE_VERSION)
+  fi
+  # 端口段 / SNI / WAN / FEC
+  alloc_middle_segment || { err "分配不到空闲端口段"; return 1; }
+  load_state
+  if [ -n "$SNI" ]; then
+    M_SNI="$SNI"
+  else
+    SNI=""; detect_sni; M_SNI="${SNI:-www.cloudflare.com}"
+  fi
+  M_WAN_IF="$WAN_IF"
+  if [ -z "$M_WAN_IF" ]; then
+    M_WAN_IF=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    [ -n "$M_WAN_IF" ] || M_WAN_IF=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  fi
+  [ -n "$M_WAN_IF" ] || { err "找不到默认路由网卡"; return 1; }
+  local fec_warn=""
+  if cpu_lacks_avx2; then
+    M_FEC="off"; fec_warn=1
+  else
+    M_FEC="on"
+  fi
+  M_EXIT_NAME="$P_NAME"; M_EXIT_ADDR="$P_ADDR"
+  M_EXIT_CARRY_PORT="$P_CARRY_PORT"; M_EXIT_SNI="$P_SNI"
+  M_EXIT_PASSWORD="$P_NODE_PW"; M_CHAIN_PASSWORD="$P_CHAIN_PW"
+  # 覆盖旧中继：先备份，失败还原
+  local bak=""
+  if has_middle; then
+    bak=$(mktemp -d) || return 1
+    cp -a "$MIDDLE_ENV_FILE" "$bak/middle.env" 2>/dev/null || true
+    local old_unit; old_unit=$(middle_unit_path)
+    [ -f "$old_unit" ] && cp -a "$old_unit" "$bak/unit"
+    remove_middle keep-binary
+  fi
+  if apply_middle; then
+    [ -n "$bak" ] && rm -rf "$bak"
+    ok "== 中继已创建，链式链接:"
+    print_middle_link
+    if [ -n "$fec_warn" ]; then
+      warn "本机 CPU 无 AVX2，链 FEC 已默认关闭（两段编码都压本机）"
+      warn "注意: 关链 FEC 与客户端/落地端 FEC 开的组合兼容性待真机验证，连不上先反馈"
+    fi
+    return 0
+  fi
+  err "== 中继创建失败"
+  if [ -n "$bak" ] && [ -f "$bak/middle.env" ]; then
+    warn "正在还原旧中继..."
+    cp -a "$bak/middle.env" "$MIDDLE_ENV_FILE"
+    [ -f "$bak/unit" ] && cp -a "$bak/unit" "$(middle_unit_path)"
+    rm -rf "$bak"
+    load_middle
+    svc_action daemon-reload "$MIDDLE_SVC" 2>/dev/null || true
+    svc_action restart "$MIDDLE_SVC" 2>/dev/null || true
+    wait_middle && warn "旧中继已恢复" || err "旧中继也没恢复，请看日志"
+  else
+    remove_middle keep-binary
+  fi
+  return 1
+}
+
 # ---- 菜单 ----
 os_name() {
 local n=""
@@ -1114,9 +1842,10 @@ if svc_is_active; then printf '%s●%s 运行中' "$C_OK" "$C_RST"; else printf 
 }
 
 # 状态头按移动端窄屏排：每项一行，只到服务状态为止；
-# 节点/端口/跳跃/伪装/SNI/开关等详情在菜单 [9] 查看当前配置里完整显示
+# 落地/中继没开不显示；详情在菜单 [1]-[5] 查看当前配置里完整显示
 menu_header() {
 load_state
+if ! has_node && has_middle; then load_middle; CORE_VER="${M_CORE_VER:-$CORE_VER}"; fi
 [ -t 1 ] && clear 2>/dev/null || true
 printf '%s' "$C_TEAL_B"
 cat <<'LOGO'
@@ -1134,15 +1863,26 @@ printf ' 系统: %s\n' "$(os_name)"
 printf ' 脚本: %s\n' "$SCRIPT_VER"
 printf ' 核心: %s\n' "${CORE_VER:-未安装}"
 printf ' 服务: %s\n' "$(svc_state)"
-if ! has_node; then
-say " 选 [1] 创建节点"
+if [ -n "$CARRY_PORT" ]; then
+printf ' 落地: %s●%s 已开启（carry %s）\n' "$C_OK" "$C_RST" "$CARRY_PORT"
+fi
+if has_middle; then
+load_middle
+if svc_is_active "$MIDDLE_SVC"; then
+printf ' 中继: %s●%s 运行中 -> %s\n' "$C_OK" "$C_RST" "${M_EXIT_NAME:-$M_EXIT_ADDR}"
+else
+printf ' 中继: %s○%s 已停止 -> %s\n' "$C_ERR" "$C_RST" "${M_EXIT_NAME:-$M_EXIT_ADDR}"
+fi
+fi
+if ! has_node && ! has_middle; then
+say " 选 [1]-[1] 创建节点"
 fi
 echo
 }
 
 require_installed() {
 is_installed && return 0
-warn "还没创建节点，先选 [1] 创建节点"
+warn "还没创建节点，先选 [1]-[1] 创建节点"
 return 1
 }
 
@@ -1156,7 +1896,7 @@ REPLY_VAL="${ans:-$cur}"
 
 # 创建/重装节点：只问节点名（回车随机/保留原名），其余全默认
 # （随机高位端口/跳跃、quic 伪装、按出口地自动选 SNI、随机密钥、默认网卡；
-#  重装时沿用现有配置）。创建后在菜单 [3] 改配置、[4] 开关自行调整。
+#  重装时沿用现有配置）。创建后在菜单 [1]-[3] 改配置、[1]-[4] 开关调整。
 # 成功后直接打印分享链接方便复制
 menu_install_wizard() {
 load_state
@@ -1167,7 +1907,7 @@ printf '节点名 [%s]（回车保留）: ' "$NAME"
 read -r nm || nm=""
 [ -n "$nm" ] && NAME="$nm"
 else
-say "创建节点（其余全默认，创建后可在 [3]/[4] 调整）"
+say "创建节点（其余全默认，创建后可在 [1]-[3]/[1]-[4] 调整）"
 printf '节点名（回车随机生成）: '
 read -r nm || nm=""
 if [ -n "$nm" ]; then NAME="$nm"; else NAME=$(random_node_name); fi
@@ -1276,9 +2016,18 @@ printf ' FEC: %s\n' "$FEC"
 printf ' streams: %s\n' "$STREAMS"
 printf ' multi 多客户端: %s\n' "$MULTI"
 printf ' 核心版本: %s\n' "${CORE_VER:-未知}"
+if [ -n "$CARRY_PORT" ]; then
+printf ' 落地: 已开启（carry UDP %s）\n' "$CARRY_PORT"
+else
+printf ' 落地: 未开启\n'
+fi
+if has_middle; then
+load_middle
+printf ' 中继: %s（UDP %s，跳跃 %s，出口 %s:%s）\n' "${M_NAME:-手动配置}" "${M_PORT:-?}" "${M_HOP:-?}" "${M_EXIT_ADDR:-?}" "${M_EXIT_CARRY_PORT:-?}"
+fi
 local masked="${PASSWORD:0:4}****"
 printf ' 密钥: %s\n' "$masked"
-say " （明文看 [2] 分享链接）"
+say " （明文看 [1]-[2] 分享链接）"
 say " 启动参数:"
 printf ' %s\n' "$(build_flags)"
 }
@@ -1290,26 +2039,24 @@ print_link both
 }
 
 menu_service() { # $1=restart|toggle|status|logs
+if [ "$1" = "status" ]; then do_status; return 0; fi
 require_installed || return 0
 case "$1" in
 restart)
 svc_action restart && wait_service \
-&& ok "== 服务已重启，tsub0 正常" || err "重启后服务异常，看 [8] 日志";;
+&& ok "== 服务已重启，tsub0 正常" || err "重启后服务异常，看 [2]-[4] 日志";;
 toggle)
 if svc_is_active; then
 svc_action stop && ok "== 服务已停止"
 else
 svc_action start && wait_service \
-&& ok "== 服务已启动" || err "启动后服务异常，看 [8] 日志"
+&& ok "== 服务已启动" || err "启动后服务异常，看 [2]-[4] 日志"
 fi;;
-status) do_status;;
 logs) say "实时日志（Ctrl+C 返回菜单）:"; show_logs_follow;;
 esac
 }
 
-main_menu() {
-as_root
-install_shortcut
+menu_node() {
 while true; do
 menu_header
 group "节点管理"
@@ -1317,22 +2064,9 @@ item 1 "创建 / 重装节点"
 item 2 "查看分享链接"
 item 3 "修改节点配置"
 item 4 "功能开关"
-echo
-group "服务控制"
-item 5 "重启服务"
-item 6 "停止 / 启动服务"
-item 7 "查看运行状态"
-item 8 "查看实时日志"
-echo
-group "配置与更新"
-item 9 "查看当前配置"
-item 10 "更新核心（官方最新版）"
-item 11 "更新脚本"
-echo
-group "核心管理"
-item_red 12 "卸载节点"
+item 5 "查看当前配置"
 sep_line
-item 0 "退出"
+item 0 "返回上一级"
 printf '请选择: '
 local c
 if ! read -r c; then echo; return 0; fi
@@ -1341,14 +2075,148 @@ case "$c" in
 2) menu_link;;
 3) menu_modify; continue;;
 4) menu_toggles; continue;;
-5) menu_service restart;;
-6) menu_service toggle;;
-7) menu_service status;;
-8) menu_service logs; continue;;
-9) menu_show_config;;
-10) do_update_core;;
-11) do_update_script;;
-12) do_uninstall confirm;;
+5) menu_show_config;;
+0) return 0;;
+*) warn "没这个选项: $c";;
+esac
+pause_key
+done
+}
+
+menu_service_ctl() {
+while true; do
+menu_header
+group "服务控制"
+item 1 "重启服务"
+item 2 "停止 / 启动服务"
+item 3 "查看运行状态"
+item 4 "查看实时日志"
+sep_line
+item 0 "返回上一级"
+printf '请选择: '
+local c
+if ! read -r c; then echo; return 0; fi
+case "$c" in
+1) menu_service restart;;
+2) menu_service toggle;;
+3) menu_service status;;
+4) menu_service logs; continue;;
+0) return 0;;
+*) warn "没这个选项: $c";;
+esac
+pause_key
+done
+}
+
+menu_middle() {
+while true; do
+menu_header
+group "中转机"
+item 1 "创建中继"
+item 2 "查看链式链接"
+item 3 "删除中继"
+sep_line
+item 0 "返回上一级"
+printf '请选择: '
+local c
+if ! read -r c; then echo; return 0; fi
+case "$c" in
+1) do_middle_create;;
+2) print_middle_link;;
+3) do_middle_delete;;
+0) return 0;;
+*) warn "没这个选项: $c";;
+esac
+pause_key
+done
+}
+
+menu_landing() {
+while true; do
+menu_header
+group "落地机"
+item 1 "开启落地 / 查看对接码"
+item 2 "重置链密码"
+item 3 "关闭落地"
+sep_line
+item 0 "返回上一级"
+printf '请选择: '
+local c
+if ! read -r c; then echo; return 0; fi
+case "$c" in
+1) do_landing_enable;;
+2) do_landing_reset_pw;;
+3) do_landing_disable;;
+0) return 0;;
+*) warn "没这个选项: $c";;
+esac
+pause_key
+done
+}
+
+menu_relay() {
+while true; do
+menu_header
+group "中继配置"
+item 1 "中转机"
+item 2 "落地机"
+sep_line
+item 0 "返回上一级"
+printf '请选择: '
+local c
+if ! read -r c; then echo; return 0; fi
+case "$c" in
+1) menu_middle; continue;;
+2) menu_landing; continue;;
+0) return 0;;
+*) warn "没这个选项: $c";;
+esac
+pause_key
+done
+}
+
+menu_update() {
+while true; do
+menu_header
+group "更新"
+item 1 "更新核心"
+item 2 "更新脚本"
+sep_line
+item 0 "返回上一级"
+printf '请选择: '
+local c
+if ! read -r c; then echo; return 0; fi
+case "$c" in
+1) do_update_core;;
+2) do_update_script;;
+0) return 0;;
+*) warn "没这个选项: $c";;
+esac
+pause_key
+done
+}
+
+main_menu() {
+as_root
+install_shortcut
+while true; do
+menu_header
+item 1 "节点管理"
+item 2 "服务控制"
+item 3 "中继配置"
+item 4 "更新"
+item_red 5 "卸载节点"
+sep_line
+item 0 "退出"
+printf '请选择: '
+local c
+if ! read -r c; then echo; return 0; fi
+case "$c" in
+1) menu_node; continue;;
+2) menu_service_ctl; continue;;
+3) menu_relay; continue;;
+4) menu_update; continue;;
+5) do_uninstall confirm;;
 0) say "再见"; return 0;;
 *) warn "没这个选项: $c";;
 esac
