@@ -37,7 +37,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.6.0"
+SCRIPT_VER="2.6.1"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -74,7 +74,7 @@ FEC="on"; STREAMS="on"; MULTI="on"; CORE_VER=""
 # 落地（carry）：挂在本机节点上，状态进 tun.env，改配置重写时保留
 CARRY_PORT=""; CARRY_PASSWORD=""
 # 中继状态（middle.env，load_middle 填充）
-M_NAME=""; M_PORT=""; M_HOP=""; M_SNI=""; M_WAN_IF=""; M_FEC=""
+M_NAME=""; M_PORT=""; M_HOP=""; M_SNI=""; M_WAN_IF=""; M_FEC=""; M_FAMILY=""
 M_EXIT_NAME=""; M_EXIT_ADDR=""; M_EXIT_CARRY_PORT=""; M_EXIT_SNI=""
 M_EXIT_PASSWORD=""; M_CHAIN_PASSWORD=""; M_CORE_VER=""
 # V4_EGRESS_IF: main 表无 v4 默认、靠策略路由（如 WARP wg-quick 表 51820）出
@@ -1329,32 +1329,72 @@ b64url_decode() {
   printf '%s' "$s" | base64 -d 2>/dev/null
 }
 
-# 落地机对外地址：接口公网 v4 优先，否则公网 v6（与链接口径一致）
-landing_addr() {
-  load_state; fill_defaults
-  local ip
-  ip=$(inbound_public_v4)
-  [ -n "$ip" ] || ip=$(public_ip 6)
-  printf '%s' "$ip"
+# 云厂商安全组/NSG 在机器外面，脚本的 ufw/iptables 管不到（OCI 实测：
+# 本机全对、云防火墙没放行新端口段，流量根本进不来）。创建中继/开启
+# 落地后把要放行的具体 UDP 端口段打印出来，照着去控制台加
+cloud_fw_reminder() { # $1=端口或段 $2=用途
+  warn "云安全组提醒: 若本机在云厂商（OCI/AWS/腾讯云等），去控制台放行 UDP $1（$2）"
+  warn "脚本只能管本机防火墙，云安全组没放行会连不上且本机日志无任何记录"
 }
 
+# 双栈选地址族：两边都有才问，单栈自动选、不打扰。结果进
+# CHOSEN_ADDR / CHOSEN_FAMILY。$1=用途文案 $2=v4地址 $3=v6地址
+# $4=默认族（4|6，回车选它）
+CHOSEN_ADDR=""; CHOSEN_FAMILY=""
+choose_addr_family() {
+  local label="$1" a4="$2" a6="$3" def="${4:-4}" ans
+  CHOSEN_ADDR=""; CHOSEN_FAMILY=""
+  if [ -n "$a4" ] && [ -n "$a6" ]; then
+    say "$label 用哪个地址族:"
+    printf ' [1] IPv4  %s\n' "$a4"
+    printf ' [2] IPv6  %s\n' "$a6"
+    while :; do
+      printf '选择 [1/2]（回车默认 %s）: ' "$([ "$def" = "6" ] && echo 2 || echo 1)"
+      read -r ans || ans=""
+      case "${ans:-$([ "$def" = "6" ] && echo 2 || echo 1)}" in
+        1) CHOSEN_ADDR="$a4"; CHOSEN_FAMILY="4"; return 0 ;;
+        2) CHOSEN_ADDR="$a6"; CHOSEN_FAMILY="6"; return 0 ;;
+        *) warn "输 1 或 2" ;;
+      esac
+    done
+  elif [ -n "$a4" ]; then
+    CHOSEN_ADDR="$a4"; CHOSEN_FAMILY="4"
+  elif [ -n "$a6" ]; then
+    CHOSEN_ADDR="$a6"; CHOSEN_FAMILY="6"
+  fi
+  return 0
+}
+
+# 落地机对外地址：v4/v6 都探到就都进对接码，中转机创建时再选
+# （旧版只带一个、按 v4 优先替用户选，A1 中转实测逻辑不对）
+landing_addrs() { # 填 L_ADDR4 / L_ADDR6
+  load_state; fill_defaults
+  L_ADDR4=$(inbound_public_v4)
+  L_ADDR6=$(public_ip 6)
+}
+L_ADDR4=""; L_ADDR6=""
+
 # 对接码：YB1. + base64url(JSON)，不加密单行。含节点密码+链密码，
-# 按分享链接同等保密。字段：落地名/地址/carry端口/链密码/节点密码/SNI
+# 按分享链接同等保密。字段：落地名/地址（addr 兼容旧版单地址，
+# addr4/addr6 双地址供中转机选族）/carry端口/链密码/节点密码/SNI/
+# 核心版本/FEC（中转机校验代际与 FEC 一致性）
 make_pairing_code() {
   load_state
   [ -n "$CARRY_PORT" ] || return 1
-  local addr
-  addr=$(landing_addr)
+  landing_addrs
+  local addr="${L_ADDR4:-$L_ADDR6}"
   [ -n "$addr" ] || return 1
   local json
-  json=$(printf '{"v":1,"name":"%s","addr":"%s","carry_port":%s,"chain_pw":"%s","node_pw":"%s","sni":"%s"}' \
-    "$(json_escape "$NAME")" "$(json_escape "$addr")" "$CARRY_PORT" \
+  json=$(printf '{"v":1,"name":"%s","addr":"%s","addr4":"%s","addr6":"%s","carry_port":%s,"chain_pw":"%s","node_pw":"%s","sni":"%s","core":"%s","fec":"%s"}' \
+    "$(json_escape "$NAME")" "$(json_escape "$addr")" \
+    "$(json_escape "$L_ADDR4")" "$(json_escape "$L_ADDR6")" "$CARRY_PORT" \
     "$(json_escape "$CARRY_PASSWORD")" "$(json_escape "$PASSWORD")" \
-    "$(json_escape "$SNI")")
+    "$(json_escape "$SNI")" "$(json_escape "$CORE_VER")" \
+    "$(json_escape "$FEC")")
   printf 'YB1.%s' "$(b64url_encode "$json")"
 }
 
-print_pairing_code() {
+print_pairing_code() { # $1=remind 时附带云安全组放行提醒（刚开启落地）
   local code
   code=$(make_pairing_code) || {
     err "对接码生成不了：没探到公网 IPv4/IPv6，或落地未开启"
@@ -1362,10 +1402,18 @@ print_pairing_code() {
   }
   say "对接码（粘到中转机 [3]-[1]-[1] 创建中继；含双密码，别外传）:"
   printf '%s\n' "$code"
+  if [ "${1:-}" = "remind" ]; then
+    load_state
+    cloud_fw_reminder "$CARRY_PORT" "落地 carry 入口"
+  fi
+  return 0
 }
 
-# 解析对接码进 P_* 全局；手动输入也填同一组变量
-P_NAME=""; P_ADDR=""; P_CARRY_PORT=""; P_CHAIN_PW=""; P_NODE_PW=""; P_SNI=""
+# 解析对接码进 P_* 全局；手动输入也填同一组变量。
+# 旧对接码没有 addr4/addr6/core/fec：addr 按族归位，core/fec 留空
+# 由创建时提示无法校验
+P_NAME=""; P_ADDR=""; P_ADDR4=""; P_ADDR6=""; P_CARRY_PORT=""
+P_CHAIN_PW=""; P_NODE_PW=""; P_SNI=""; P_CORE=""; P_FEC=""
 parse_pairing_code() { # $1=对接码
   local json
   case "$1" in YB1.*) ;; *) return 1 ;; esac
@@ -1373,11 +1421,19 @@ parse_pairing_code() { # $1=对接码
   [ -n "$json" ] || return 1
   P_NAME=$(json_get_str "$json" name)
   P_ADDR=$(json_get_str "$json" addr)
+  P_ADDR4=$(json_get_str "$json" addr4)
+  P_ADDR6=$(json_get_str "$json" addr6)
   P_CARRY_PORT=$(json_get_num "$json" carry_port)
   P_CHAIN_PW=$(json_get_str "$json" chain_pw)
   P_NODE_PW=$(json_get_str "$json" node_pw)
   P_SNI=$(json_get_str "$json" sni)
-  [ -n "$P_ADDR" ] && valid_port "$P_CARRY_PORT" \
+  P_CORE=$(json_get_str "$json" core)
+  P_FEC=$(json_get_str "$json" fec)
+  if [ -z "$P_ADDR4" ] && [ -z "$P_ADDR6" ]; then
+    case "$P_ADDR" in *:*) P_ADDR6="$P_ADDR" ;; '') ;; *) P_ADDR4="$P_ADDR" ;; esac
+  fi
+  case "$P_FEC" in ''|on|off) ;; *) return 1 ;; esac
+  { [ -n "$P_ADDR4" ] || [ -n "$P_ADDR6" ]; } && valid_port "$P_CARRY_PORT" \
     && valid_password "$P_CHAIN_PW" && valid_password "$P_NODE_PW"
 }
 
@@ -1405,7 +1461,7 @@ do_landing_enable() { # 开启或查看对接码
   CARRY_PASSWORD=$(random_hex 12)
   if apply_with_rollback; then
     ok "== 落地已开启（carry UDP $CARRY_PORT）"
-    print_pairing_code
+    print_pairing_code remind
   else
     err "== 落地开启失败，已还原旧配置"
     return 1
@@ -1461,6 +1517,7 @@ load_middle() {
   M_SNI=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_SNI)
   M_WAN_IF=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_WAN_IF)
   M_FEC=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_FEC)
+  M_FAMILY=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_FAMILY)
   M_EXIT_NAME=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_EXIT_NAME)
   M_EXIT_ADDR=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_EXIT_ADDR)
   M_EXIT_CARRY_PORT=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_EXIT_CARRY_PORT)
@@ -1519,6 +1576,7 @@ YAMABIKO_MIDDLE_HOP=$M_HOP
 YAMABIKO_MIDDLE_SNI=$M_SNI
 YAMABIKO_MIDDLE_WAN_IF=$M_WAN_IF
 YAMABIKO_MIDDLE_FEC=$M_FEC
+YAMABIKO_MIDDLE_FAMILY=$M_FAMILY
 YAMABIKO_EXIT_NAME=$M_EXIT_NAME
 YAMABIKO_EXIT_ADDR=$M_EXIT_ADDR
 YAMABIKO_EXIT_CARRY_PORT=$M_EXIT_CARRY_PORT
@@ -1660,9 +1718,10 @@ print_middle_link() {
   load_state
   [ -n "$WAN_IF" ] || WAN_IF="$M_WAN_IF"
   printf '1. %s  UDP %s\n' "$M_NAME" "$M_PORT"
-  local ip4 ip6
-  ip4=$(inbound_public_v4)
-  ip6=$(public_ip 6)
+  local ip4="" ip6=""
+  # 创建时选定的入口族只出那一条链接；旧中继没存族（空）双出兼容
+  [ "$M_FAMILY" = "6" ] || ip4=$(inbound_public_v4)
+  [ "$M_FAMILY" = "4" ] || ip6=$(public_ip 6)
   [ -n "$ip4" ] && printf '   IPv4: %s\n' "$(make_middle_link "$ip4")"
   [ -n "$ip6" ] && printf '   IPv6: %s\n' "$(make_middle_link "$ip6")"
   if [ -z "$ip4" ] && [ -z "$ip6" ]; then
@@ -1727,7 +1786,7 @@ do_middle_create() {
   if [ -n "$code" ]; then
     parse_pairing_code "$code" || { err "对接码解析失败，检查是否完整粘贴"; return 1; }
   else
-    P_NAME=""; P_ADDR=""; P_CARRY_PORT=""; P_CHAIN_PW=""; P_NODE_PW=""; P_SNI=""
+    P_NAME=""; P_ADDR=""; P_ADDR4=""; P_ADDR6=""; P_CARRY_PORT=""; P_CHAIN_PW=""; P_NODE_PW=""; P_SNI=""; P_CORE=""; P_FEC=""
     ask "落地节点名" ""; P_NAME="$REPLY_VAL"
     ask "落地地址" ""; P_ADDR="$REPLY_VAL"
     ask "落地 carry 端口" ""; P_CARRY_PORT="$REPLY_VAL"
@@ -1741,6 +1800,13 @@ do_middle_create() {
       return 1
     fi
   fi
+  # 落地地址选族：对接码双地址才问（服务器间链路默认 IPv6），
+  # 单地址/手动输入自动定，不替用户默认选
+  if [ -z "$P_ADDR" ] || { [ -n "$P_ADDR4" ] && [ -n "$P_ADDR6" ]; }; then
+    choose_addr_family "落地机" "$P_ADDR4" "$P_ADDR6" 6
+    P_ADDR="$CHOSEN_ADDR"
+  fi
+  [ -n "$P_ADDR" ] || { err "落地地址为空"; return 1; }
   [ -n "$P_NAME" ] || P_NAME="exit"
   valid_name "$P_NAME" || { err "落地节点名不对（不能有空白或 #）: $P_NAME"; return 1; }
   case "$P_ADDR" in ''|*[!A-Za-z0-9.:-]*) err "落地地址不对: $P_ADDR"; return 1 ;; esac
@@ -1791,6 +1857,41 @@ do_middle_create() {
   else
     M_FEC="on"
   fi
+  # 中转入口选族：本机双栈才问（客户端接入默认 IPv4 兼容性好），
+  # 单栈自动定。选定族存 middle.env，链式链接只出该族一条
+  load_state
+  local in4 in6
+  in4=$(inbound_public_v4); in6=$(public_ip 6)
+  if [ -z "$in4" ] && [ -z "$in6" ]; then
+    err "没探到本机公网 IPv4/IPv6，中转入口链接生成不了，检查网卡地址"
+    return 1
+  fi
+  choose_addr_family "中转入口" "$in4" "$in6" 4
+  M_FAMILY="$CHOSEN_FAMILY"
+  # 对接码兼容性校验：核心代际不同线缆不通，FEC 两端不一致链路
+  # 异常，都先警告确认再建，不默默建一条连不上的链
+  local compat_warn=""
+  if [ -z "$P_CORE" ]; then
+    compat_warn="${compat_warn}对接码是旧版生成的，没带核心版本/FEC，无法校验代际与 FEC 一致性；"
+  else
+    local pg lg
+    pg=$(core_generation "$P_CORE"); lg=$(core_generation "$M_CORE_VER")
+    if [ -n "$pg" ] && [ -n "$lg" ] && [ "$pg" != "$lg" ]; then
+      compat_warn="${compat_warn}核心代际不同（落地 $P_CORE / 本机 ${M_CORE_VER:-未知}），跨代线缆不通，先把两边升到同代；"
+    elif [ "$P_CORE" != "$M_CORE_VER" ]; then
+      warn "核心版本不同（落地 $P_CORE / 本机 ${M_CORE_VER:-未知}），同代可互通，建议升齐"
+    fi
+    if [ -n "$P_FEC" ] && [ "$P_FEC" != "$M_FEC" ]; then
+      compat_warn="${compat_warn}FEC 不一致（落地 $P_FEC / 中转链 $M_FEC），两端须一致；"
+    fi
+  fi
+  if [ -n "$compat_warn" ]; then
+    warn "兼容性提醒: $compat_warn"
+    local cans
+    printf '仍要创建吗 [y/N]: '
+    read -r cans || cans=""
+    case "$cans" in y|Y|yes|YES) ;; *) say "已取消"; return 0 ;; esac
+  fi
   M_EXIT_NAME="$P_NAME"; M_EXIT_ADDR="$P_ADDR"
   M_EXIT_CARRY_PORT="$P_CARRY_PORT"; M_EXIT_SNI="$P_SNI"
   M_EXIT_PASSWORD="$P_NODE_PW"; M_CHAIN_PASSWORD="$P_CHAIN_PW"
@@ -1807,6 +1908,7 @@ do_middle_create() {
     [ -n "$bak" ] && rm -rf "$bak"
     ok "== 中继已创建，链式链接:"
     print_middle_link
+    cloud_fw_reminder "$M_HOP" "中转入口端口跳跃段，含主端口 $M_PORT"
     if [ -n "$fec_warn" ]; then
       warn "本机 CPU 无 AVX2，链 FEC 已默认关闭（两段编码都压本机）"
       warn "注意: 关链 FEC 与客户端/落地端 FEC 开的组合兼容性待真机验证，连不上先反馈"
