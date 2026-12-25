@@ -37,7 +37,7 @@
 # 菜单交互参考 singbox-lite（状态头 + 分组编号菜单），代码为本项目重写。
 set -uo pipefail
 
-SCRIPT_VER="2.6.1"
+SCRIPT_VER="2.6.2"
 UPSTREAM_REPO="AFK-in-RL/tsubasa"
 SELF_RAW_URL="https://raw.githubusercontent.com/troublessh/yb-node-install/main/yamabiko-node-install.sh"
 
@@ -74,7 +74,7 @@ FEC="on"; STREAMS="on"; MULTI="on"; CORE_VER=""
 # 落地（carry）：挂在本机节点上，状态进 tun.env，改配置重写时保留
 CARRY_PORT=""; CARRY_PASSWORD=""
 # 中继状态（middle.env，load_middle 填充）
-M_NAME=""; M_PORT=""; M_HOP=""; M_SNI=""; M_WAN_IF=""; M_FEC=""; M_FAMILY=""
+M_NAME=""; M_PORT=""; M_HOP=""; M_SNI=""; M_WAN_IF=""; M_FEC=""; M_FAMILY=""; M_ADDR=""
 M_EXIT_NAME=""; M_EXIT_ADDR=""; M_EXIT_CARRY_PORT=""; M_EXIT_SNI=""
 M_EXIT_PASSWORD=""; M_CHAIN_PASSWORD=""; M_CORE_VER=""
 # V4_EGRESS_IF: main 表无 v4 默认、靠策略路由（如 WARP wg-quick 表 51820）出
@@ -447,10 +447,11 @@ is_private_v4() {
 }
 
 # 入站公网 v4：读网卡 global 地址、滤掉私网段，优先 WAN 网卡。
-# 不用 curl 探出口 IP——WARP/NAT 出口的公网 IP 不是入站地址，
-# 拿它拼链接是假链接（纯 v6+WARP、内网 v4 机都中招）。
-# 1:1 NAT 映射公网 IP 但接口是私网地址的机器（如 OCI）按此口径也只出
-# IPv6 一条；接口真有公网 v4 才出双链接
+# 节点分享链接只认这个（自动打印、不替用户猜）：不用 curl 探出口 IP，
+# WARP/NAT 出口的公网 IP 未必是入站地址，拿它拼链接可能是假链接。
+# 1:1 NAT 映射公网 IP 但接口是私网地址的机器（如 OCI A1：网卡
+# 10.0.0.82、公网 IP 靠 NAT 映射入站）按此口径节点链接只出 IPv6；
+# 中继入口选优先族、落地对接码带双地址，走下面的 entry_public_v4
 inbound_public_v4() {
   local dev addr first=""
   while read -r dev addr; do
@@ -466,7 +467,69 @@ EOF_ADDRS
   printf '%s' "$first"
 }
 
-public_ip() { # $1 = 6（v4 链接地址走 inbound_public_v4，不探出口）
+# 合法公网 v4：四段数字、每段 0-255、且不在私网/保留段。
+# 探测接口回什么都可能（错误页、截断），不校验就拼链接是假链接
+valid_public_v4() {
+  local o1 o2 o3 o4 rest
+  IFS=. read -r o1 o2 o3 o4 rest <<EOF_IP
+$1
+EOF_IP
+  [ -z "$rest" ] || return 1
+  local o
+  for o in "$o1" "$o2" "$o3" "$o4"; do
+    case "$o" in ''|*[!0-9]*|0?*) return 1 ;; esac
+    [ "$o" -le 255 ] || return 1
+  done
+  ! is_private_v4 "$1"
+}
+
+# 某网卡上有私网 v4 地址（scope global）才算这条 v4 线路真实存在；
+# 纯 v6 机没有，WARP 隧道的地址挂在隧道网卡上、也不在这里认
+dev_has_private_v4() { # $1=网卡
+  local addr
+  for addr in $(ip -4 addr show dev "$1" scope global 2>/dev/null | awk '
+    /inet / { a = $2; sub(/\/.*/, "", a); print a }'); do
+    is_private_v4 "$addr" && return 0
+  done
+  return 1
+}
+
+# 出口公网 v4 探测：逐个试 v4 接口，拿到合法公网地址才算数
+probe_egress_v4() {
+  local ip="" url
+  for url in https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.co/ip; do
+    ip=$(curl -4 -fsS --max-time 5 "$url" 2>/dev/null | tr -d ' \r\n' || true)
+    if valid_public_v4 "$ip"; then printf '%s' "$ip"; return 0; fi
+    ip=""
+  done
+  return 0
+}
+
+# 入口可选的公网 v4（中转入口选优先族、落地对接码双地址用）：
+# 网卡上有公网 v4 直接用；网卡只有私网 v4 时再探出口公网 IP，
+# 供 1:1 NAT 映射入站的机器（如 OCI）也能选 IPv4 入口——2.6.1
+# 只认网卡公网 v4，这类机器被判单栈、入口族根本没得选。
+# 探到的只是出口 IP、入站通不通脚本验不了：中转入口处只把它作为
+# 选项摆给用户选（标注 NAT 探测），不自动替用户定；落地对接码带上
+# 它后中转机默认用 IPv4 连落地（见 pick_landing_addr），故对接码
+# 打印时对 NAT 探测的 v4 另行警告确认映射入站。
+# 排除假候选：main 表没有原生 v4 默认（纯 v6+WARP 策略路由/
+# 分流路由，出口是 WARP、入站不存在）、默认走隧道网卡、
+# 默认网卡上连私网 v4 都没有——这些一律不探、不给 v4 选项
+entry_public_v4() {
+  local ip dev
+  ip=$(inbound_public_v4)
+  if [ -n "$ip" ]; then printf '%s' "$ip"; return 0; fi
+  dev=$(native_v4_default_dev)
+  [ -n "$dev" ] || return 0
+  case "$dev" in
+    wg*|*warp*|tun*|tap*|utun*|tsub0|tailscale*|zt*) return 0 ;;
+  esac
+  dev_has_private_v4 "$dev" || return 0
+  probe_egress_v4
+}
+
+public_ip() { # $1 = 6（v4 节点链接地址走 inbound_public_v4，不探出口）
   local ip="" url
   # 注意: api.ipify.org 只有 A 记录，curl -6 打它必失败（旧版探不到公网 v6 的根因）；
   # v6 必须用 api6.ipify.org 等双栈/v6 接口。逐个试，拿到合法地址才算数
@@ -1337,17 +1400,19 @@ cloud_fw_reminder() { # $1=端口或段 $2=用途
   warn "脚本只能管本机防火墙，云安全组没放行会连不上且本机日志无任何记录"
 }
 
-# 双栈选地址族：两边都有才问，单栈自动选、不打扰。结果进
-# CHOSEN_ADDR / CHOSEN_FAMILY。$1=用途文案 $2=v4地址 $3=v6地址
-# $4=默认族（4|6，回车选它）
+# 中转入口选优先族：双栈（含 NAT 候选）才问，单栈自动定、不打扰。
+# 两个选项就是入口类型：IPv4 优先用 v4 做入口，IPv6 优先用 v6 做
+# 入口，链式链接只出选定族一条。结果进 CHOSEN_ADDR / CHOSEN_FAMILY。
+# $1=用途文案 $2=v4地址 $3=v6地址 $4=默认族（4|6，回车选它）
+# $5=v4 行尾注（可选，如 NAT 探测标注）
 CHOSEN_ADDR=""; CHOSEN_FAMILY=""
 choose_addr_family() {
-  local label="$1" a4="$2" a6="$3" def="${4:-4}" ans
+  local label="$1" a4="$2" a6="$3" def="${4:-4}" note4="${5:-}" ans
   CHOSEN_ADDR=""; CHOSEN_FAMILY=""
   if [ -n "$a4" ] && [ -n "$a6" ]; then
-    say "$label 用哪个地址族:"
-    printf ' [1] IPv4  %s\n' "$a4"
-    printf ' [2] IPv6  %s\n' "$a6"
+    say "$label:"
+    printf ' [1] IPv4 优先  %s%s\n' "$a4" "$note4"
+    printf ' [2] IPv6 优先  %s\n' "$a6"
     while :; do
       printf '选择 [1/2]（回车默认 %s）: ' "$([ "$def" = "6" ] && echo 2 || echo 1)"
       read -r ans || ans=""
@@ -1365,18 +1430,55 @@ choose_addr_family() {
   return 0
 }
 
-# 落地机对外地址：v4/v6 都探到就都进对接码，中转机创建时再选
-# （旧版只带一个、按 v4 优先替用户选，A1 中转实测逻辑不对）
+# 中转入口选优先族：本机双栈（含 NAT 探测到的公网 v4）才问，单栈
+# 自动定。结果进 M_FAMILY / M_ADDR（存 middle.env，链式链接只出选定
+# 族一条；M_ADDR 兼作探测接口临时不可用时的链接地址兜底）。
+# 默认按现有口径：v4 是 NAT 出口探测来的（网卡私网、公网 IP 靠映射
+# 入站）时标注提醒，且有 v6 可选时默认 IPv6 优先——探测只证明出口、
+# 入站通不通没验过，默认给已证入站的 v6，想用 v4 入口（如 OCI
+# 1:1 NAT）明确选 1；网卡真有公网 v4 时默认 IPv4 优先（兼容性好）
+choose_middle_entry() { # $1=本机 v4 入口候选 $2=本机 v6 地址
+  local in4="$1" in6="$2" def=4 note=""
+  [ -n "$in4" ] || [ -n "$in6" ] || return 1
+  if [ -n "$in4" ] && [ -z "$(inbound_public_v4)" ]; then
+    if [ -n "$in6" ]; then
+      warn "本机网卡是私网 IPv4，公网 IPv4 $in4 是出口探测到的：云厂商 1:1 NAT 映射入站（如 OCI）可选 IPv4 优先；共享 NAT 出口入站不通、别选"
+      def=6
+    else
+      warn "本机网卡是私网 IPv4，公网 IPv4 $in4 是出口探测到的，单栈自动用它做入口：确认公网 IP 已映射入站（如 OCI 1:1 NAT），共享 NAT 出口连不上"
+    fi
+    note="（NAT 探测）"
+  fi
+  choose_addr_family "中转入口类型" "$in4" "$in6" "$def" "$note"
+  M_FAMILY="$CHOSEN_FAMILY"
+  M_ADDR="$CHOSEN_ADDR"
+  return 0
+}
+
+# 落地机对外地址：v4/v6 都探到就都进对接码，中转机按策略默认用
+# IPv4 连落地、纯 IPv6 落地机才用 IPv6（见 pick_landing_addr，
+# 不再问落地族）。v4 走 entry_public_v4：1:1 NAT 落地机（如 OCI）
+# 网卡私网也能把探测到的公网 v4 带进对接码
 landing_addrs() { # 填 L_ADDR4 / L_ADDR6
   load_state; fill_defaults
-  L_ADDR4=$(inbound_public_v4)
+  L_ADDR4=$(entry_public_v4)
   L_ADDR6=$(public_ip 6)
 }
 L_ADDR4=""; L_ADDR6=""
 
+# 中转机连落地机的地址策略：有 IPv4 就用 IPv4，纯 IPv6 落地机才用
+# IPv6，不问用户。手动输入时 P_ADDR4/P_ADDR6 为空，保留手填 P_ADDR
+pick_landing_addr() { # 结果进 P_ADDR
+  if [ -n "$P_ADDR4" ]; then
+    P_ADDR="$P_ADDR4"
+  elif [ -n "$P_ADDR6" ]; then
+    P_ADDR="$P_ADDR6"
+  fi
+}
+
 # 对接码：YB1. + base64url(JSON)，不加密单行。含节点密码+链密码，
 # 按分享链接同等保密。字段：落地名/地址（addr 兼容旧版单地址，
-# addr4/addr6 双地址供中转机选族）/carry端口/链密码/节点密码/SNI/
+# addr4/addr6 双地址供中转机按 IPv4 默认策略取址）/carry端口/链密码/节点密码/SNI/
 # 核心版本/FEC（中转机校验代际与 FEC 一致性）
 make_pairing_code() {
   load_state
@@ -1402,6 +1504,12 @@ print_pairing_code() { # $1=remind 时附带云安全组放行提醒（刚开启
   }
   say "对接码（粘到中转机 [3]-[1]-[1] 创建中继；含双密码，别外传）:"
   printf '%s\n' "$code"
+  # 网卡无公网 v4 但对接码带了 v4，说明是 NAT 出口探测来的：
+  # 中转机默认用这个 IPv4 连落地，先确认公网 IP 真映射入站
+  if parse_pairing_code "$code" && [ -n "$P_ADDR4" ] \
+     && [ -z "$(inbound_public_v4)" ]; then
+    warn "对接码里的 IPv4 是 NAT 出口探测到的，中转机默认用它连落地，确认公网 IP 已映射入站（如 OCI 1:1 NAT），共享 NAT 出口连不上"
+  fi
   if [ "${1:-}" = "remind" ]; then
     load_state
     cloud_fw_reminder "$CARRY_PORT" "落地 carry 入口"
@@ -1518,6 +1626,7 @@ load_middle() {
   M_WAN_IF=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_WAN_IF)
   M_FEC=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_FEC)
   M_FAMILY=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_FAMILY)
+  M_ADDR=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_MIDDLE_ADDR)
   M_EXIT_NAME=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_EXIT_NAME)
   M_EXIT_ADDR=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_EXIT_ADDR)
   M_EXIT_CARRY_PORT=$(env_get_file "$MIDDLE_ENV_FILE" YAMABIKO_EXIT_CARRY_PORT)
@@ -1577,6 +1686,7 @@ YAMABIKO_MIDDLE_SNI=$M_SNI
 YAMABIKO_MIDDLE_WAN_IF=$M_WAN_IF
 YAMABIKO_MIDDLE_FEC=$M_FEC
 YAMABIKO_MIDDLE_FAMILY=$M_FAMILY
+YAMABIKO_MIDDLE_ADDR=$M_ADDR
 YAMABIKO_EXIT_NAME=$M_EXIT_NAME
 YAMABIKO_EXIT_ADDR=$M_EXIT_ADDR
 YAMABIKO_EXIT_CARRY_PORT=$M_EXIT_CARRY_PORT
@@ -1718,11 +1828,26 @@ print_middle_link() {
   load_state
   [ -n "$WAN_IF" ] || WAN_IF="$M_WAN_IF"
   printf '1. %s  UDP %s\n' "$M_NAME" "$M_PORT"
-  local ip4="" ip6=""
-  # 创建时选定的入口族只出那一条链接；旧中继没存族（空）双出兼容
-  [ "$M_FAMILY" = "6" ] || ip4=$(inbound_public_v4)
-  [ "$M_FAMILY" = "4" ] || ip6=$(public_ip 6)
+  local ip4="" ip6="" nat4=""
+  # 创建时选定的入口族只出那一条链接；旧中继没存族（空）双出兼容。
+  # v4 走 entry_public_v4（含 NAT 探测），与创建时选入口同一口径——
+  # 否则 NAT 机选了 IPv4 入口、这里却探不到 v4，链接出不来。
+  # 探测临时失败时用创建时存下的选定地址兜底（M_ADDR）
+  if [ "$M_FAMILY" != "6" ]; then
+    ip4=$(entry_public_v4)
+    if [ -n "$ip4" ] && [ -z "$(inbound_public_v4)" ]; then nat4=1; fi
+    if [ -z "$ip4" ] && [ "$M_FAMILY" = "4" ]; then
+      case "$M_ADDR" in *:*) ;; *) ip4="$M_ADDR" ;; esac
+    fi
+  fi
+  if [ "$M_FAMILY" != "4" ]; then
+    ip6=$(public_ip 6)
+    if [ -z "$ip6" ] && [ "$M_FAMILY" = "6" ]; then
+      case "$M_ADDR" in *:*) ip6="$M_ADDR" ;; esac
+    fi
+  fi
   [ -n "$ip4" ] && printf '   IPv4: %s\n' "$(make_middle_link "$ip4")"
+  [ -n "$nat4" ] && warn "   （IPv4 为 NAT 出口探测，须公网 IP 已映射入站才通，如 OCI 1:1 NAT）"
   [ -n "$ip6" ] && printf '   IPv6: %s\n' "$(make_middle_link "$ip6")"
   if [ -z "$ip4" ] && [ -z "$ip6" ]; then
     warn "   （没探到公网 IPv4/IPv6，链接生成不了，检查网卡地址）"
@@ -1800,12 +1925,8 @@ do_middle_create() {
       return 1
     fi
   fi
-  # 落地地址选族：对接码双地址才问（服务器间链路默认 IPv6），
-  # 单地址/手动输入自动定，不替用户默认选
-  if [ -z "$P_ADDR" ] || { [ -n "$P_ADDR4" ] && [ -n "$P_ADDR6" ]; }; then
-    choose_addr_family "落地机" "$P_ADDR4" "$P_ADDR6" 6
-    P_ADDR="$CHOSEN_ADDR"
-  fi
+  # 落地地址不问族：默认 IPv4，纯 IPv6 落地机才用 IPv6
+  pick_landing_addr
   [ -n "$P_ADDR" ] || { err "落地地址为空"; return 1; }
   [ -n "$P_NAME" ] || P_NAME="exit"
   valid_name "$P_NAME" || { err "落地节点名不对（不能有空白或 #）: $P_NAME"; return 1; }
@@ -1857,17 +1978,19 @@ do_middle_create() {
   else
     M_FEC="on"
   fi
-  # 中转入口选族：本机双栈才问（客户端接入默认 IPv4 兼容性好），
-  # 单栈自动定。选定族存 middle.env，链式链接只出该族一条
+  # 只选中转入口类型：IPv4 优先用 v4 做入口，IPv6 优先用 v6 做
+  # 入口；本机双栈（含 NAT 候选）才问，单栈自动定。v4 候选走
+  # entry_public_v4——网卡私网的 1:1 NAT 机（如 OCI A1）靠出口
+  # 探测补公网 v4 也算双栈、能选 IPv4 入口（2.6.1 只认网卡公网
+  # v4，这类机器被判单栈、根本不问）。选定族/地址存 middle.env，
+  # 链式链接只出该族一条
   load_state
   local in4 in6
-  in4=$(inbound_public_v4); in6=$(public_ip 6)
-  if [ -z "$in4" ] && [ -z "$in6" ]; then
+  in4=$(entry_public_v4); in6=$(public_ip 6)
+  if ! choose_middle_entry "$in4" "$in6"; then
     err "没探到本机公网 IPv4/IPv6，中转入口链接生成不了，检查网卡地址"
     return 1
   fi
-  choose_addr_family "中转入口" "$in4" "$in6" 4
-  M_FAMILY="$CHOSEN_FAMILY"
   # 对接码兼容性校验：核心代际不同线缆不通，FEC 两端不一致链路
   # 异常，都先警告确认再建，不默默建一条连不上的链
   local compat_warn=""
@@ -2125,7 +2248,9 @@ printf ' 落地: 未开启\n'
 fi
 if has_middle; then
 load_middle
-printf ' 中继: %s（UDP %s，跳跃 %s，出口 %s:%s）\n' "${M_NAME:-手动配置}" "${M_PORT:-?}" "${M_HOP:-?}" "${M_EXIT_ADDR:-?}" "${M_EXIT_CARRY_PORT:-?}"
+printf ' 中继: %s（UDP %s，跳跃 %s，出口 %s:%s' "${M_NAME:-手动配置}" "${M_PORT:-?}" "${M_HOP:-?}" "${M_EXIT_ADDR:-?}" "${M_EXIT_CARRY_PORT:-?}"
+[ -n "$M_FAMILY" ] && printf '，入口 IPv%s' "$M_FAMILY"
+printf '）\n'
 fi
 local masked="${PASSWORD:0:4}****"
 printf ' 密钥: %s\n' "$masked"
